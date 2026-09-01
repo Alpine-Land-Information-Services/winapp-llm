@@ -30,11 +30,68 @@ public sealed class SnapshotDifferTests
 
         Assert.Empty(result.Added);
         Assert.Empty(result.Removed);
-        Assert.Contains(result.Changed, change =>
-            change.Field == "ref"
-            && Equals(change.From, "mnu-settings-1111")
-            && Equals(change.To, "mnu-settings-2222"));
-        Assert.Contains(result.Changed, change => change.Field == "value");
+        Assert.Equal("value", Assert.Single(result.Changed).Field);
+    }
+
+    [Fact]
+    public void Compute_RepairsRecreatedPeerWhenAutomationIdIsStableAndNameChanges()
+    {
+        var beforeElement = Element("chk-autosave-1111", name: "Autosave: On", automationId: "Autosave", toggle: "on");
+        var afterElement = Element("chk-autosave-2222", name: "Autosave: Off", automationId: "Autosave", toggle: "off");
+
+        var result = SnapshotDiffer.Compute(Snapshot(beforeElement), Snapshot(afterElement), new DiffOptions());
+
+        Assert.Empty(result.Added);
+        Assert.Empty(result.Removed);
+        Assert.Equal(["name", "toggleState"], result.Changed.Select(change => change.Field).Order().ToArray());
+    }
+
+    [Fact]
+    public void Compute_RepairsUnnamedRecreatedSiblingsByOrdinalWhenCountsMatch()
+    {
+        var before = Snapshot(
+            Element("txt-memory-1111", name: "700 MB", automationId: null, bounds: [10, 10, 80, 20]),
+            Element("txt-status-1111", name: "Ready", automationId: null, bounds: [10, 40, 80, 20]));
+        var after = Snapshot(
+            Element("txt-memory-2222", name: "701 MB", automationId: null, bounds: [10, 10, 80, 20]),
+            Element("txt-status-2222", name: "Busy", automationId: null, bounds: [10, 40, 80, 20]));
+
+        var result = SnapshotDiffer.Compute(before, after, new DiffOptions());
+
+        Assert.Empty(result.Added);
+        Assert.Empty(result.Removed);
+        Assert.Equal(2, result.Changed.Count(change => change.Field == "name"));
+        Assert.DoesNotContain(result.Changed, change => change.Field == "ref");
+    }
+
+    [Fact]
+    public void Compute_DoesNotOrdinalPairWhenSiblingCountsDiffer()
+    {
+        var before = Snapshot(Element("txt-memory-1111", name: "700 MB", automationId: null));
+        var after = Snapshot(
+            Element("txt-memory-2222", name: "701 MB", automationId: null),
+            Element("txt-status-2222", name: "Busy", automationId: null));
+
+        var result = SnapshotDiffer.Compute(before, after, new DiffOptions());
+
+        Assert.Single(result.Removed);
+        Assert.Equal(2, result.Added.Count);
+        Assert.Empty(result.Changed);
+    }
+
+    [Fact]
+    public void Compute_PrioritizesValuesAndStatesBeforeNames()
+    {
+        var before = Snapshot(
+            Element("aaa-name", name: "Ready"),
+            Element("zzz-value", value: "Draft"));
+        var after = Snapshot(
+            Element("aaa-name", name: "Busy"),
+            Element("zzz-value", value: "Final"));
+
+        var result = SnapshotDiffer.Compute(before, after, new DiffOptions());
+
+        Assert.Equal(["value", "name"], result.Changed.Select(change => change.Field).ToArray());
     }
 
     [Fact]
@@ -88,20 +145,26 @@ public sealed class SnapshotDifferTests
 
     private static ElementSnapshot Element(
         string elementRef,
+        string? name = "Settings",
+        string? automationId = "SettingsMenu",
         string? value = null,
         string? toggle = null,
         double[]? bounds = null) => new()
-    {
-        Ref = elementRef,
-        Type = "MenuItem",
-        Name = "Settings",
-        AutomationId = "SettingsMenu",
-        Enabled = true,
-        Value = value,
-        ToggleState = toggle,
-        Bounds = bounds,
-        Hwnd = 10,
-        AncestorPath = ["Window:App", "MenuBar:Main"],
-        StructuralKey = "MenuItem\u001fSettingsMenu\u001fSettings\u001fWindow:App>MenuBar:Main",
-    };
+        {
+            Ref = elementRef,
+            Type = "MenuItem",
+            Name = name,
+            AutomationId = automationId,
+            Enabled = true,
+            Value = value,
+            ToggleState = toggle,
+            Bounds = bounds,
+            Hwnd = 10,
+            AncestorPath = ["Window:App", "MenuBar:Main"],
+            StructuralKey = SnapshotService.BuildStructuralKey(
+                "MenuItem",
+                automationId,
+                name,
+                ["Window:App", "MenuBar:Main"]),
+        };
 }

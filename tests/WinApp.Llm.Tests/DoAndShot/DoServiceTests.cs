@@ -72,6 +72,8 @@ public sealed class DoServiceTests
         Assert.NotNull(result.Expect);
         Assert.True(result.Expect.Met);
         Assert.Empty(result.Expect.Unmet);
+        Assert.Empty(result.Expect.PreSatisfied);
+        Assert.False(result.Expect.RefStale);
         Assert.Contains(host.Client.CallsTo("wait-for"), call => call[2] == "Preferences" && ScriptedWinAppClient.HwndOf(call) == DoTestHost.PopupHwnd);
 
         Assert.Equal(1, result.Diff.WindowsAdded);
@@ -108,9 +110,123 @@ public sealed class DoServiceTests
         Assert.NotNull(result.Expect);
         Assert.False(result.Expect.Met);
         Assert.Equal(["appears:Preferences"], result.Expect.Unmet);
+        Assert.Equal(["appears:Save"], result.Expect.PreSatisfied);
         Assert.InRange(result.Expect.WaitedMs, 300, 5000);
         Assert.Equal(2, result.After.Snap);
         Assert.Contains(result.Warnings, warning => warning.Contains("appears:Save", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Invoke_AllExpectationsPreSatisfied_ListsThem_WaitsZero_AndNeverProbes()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ => ScriptedWinAppClient.Ok(InvokeJson));
+
+        var result = await host.Do.RunAsync(
+            host.Session,
+            new DoRequest("invoke", "btn-save-bbbb", null, ["appears:Save", "toggle:chk-autosave-dddd=off"]),
+            CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.NotNull(result.Expect);
+        Assert.True(result.Expect.Met);
+        Assert.Equal(0, result.Expect.WaitedMs);
+        Assert.Empty(result.Expect.Unmet);
+        Assert.Equal(["appears:Save", "toggle:chk-autosave-dddd=off"], result.Expect.PreSatisfied);
+        Assert.False(result.Expect.RefStale);
+        Assert.Empty(host.Client.CallsTo("wait-for"));
+        Assert.Equal(2, result.Warnings.Count(warning => warning.Contains("already true", StringComparison.Ordinal)));
+        Assert.Contains("\"preSatisfied\":2", Assert.Single(host.LogLines()));
+    }
+
+    [Fact]
+    public async Task Invoke_MixedExpectations_ListsOnlyThePreSatisfiedOnes_AndProbesTheRest()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            host.OpenPopup();
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session,
+            new DoRequest("invoke", "mnu-settings-aaaa", null, ["appears:Save", "appears:Preferences"]),
+            CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.True(result.Expect!.Met);
+        Assert.Empty(result.Expect.Unmet);
+        Assert.Equal(["appears:Save"], result.Expect.PreSatisfied);
+        var probes = host.Client.CallsTo("wait-for").ToList();
+        Assert.NotEmpty(probes);
+        Assert.All(probes, call => Assert.Equal("Preferences", call[2]));
+    }
+
+    [Fact]
+    public async Task Invoke_RecreatedControl_MeetsToggleThroughStructuralIdentity_AndFlagsRefStale()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            host.Trees[DoTestHost.MainHwnd] = TreeWithAutosave(("chk-autosave-9999", "On"));
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session,
+            new DoRequest("invoke", "chk-autosave-dddd", null, ["toggle:chk-autosave-dddd=on"], TimeoutMs: 200),
+            CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.True(result.Expect!.Met);
+        Assert.True(result.Expect.RefStale);
+        Assert.Empty(result.Expect.Unmet);
+        Assert.Empty(result.Expect.PreSatisfied);
+        Assert.Contains(result.Warnings, warning => warning.Contains("chk-autosave-dddd", StringComparison.Ordinal) && warning.Contains("chk-autosave-9999", StringComparison.Ordinal));
+        Assert.Contains("\"refStale\":true", Assert.Single(host.LogLines()));
+    }
+
+    [Fact]
+    public async Task SetValue_RecreatedControl_MeetsValueThroughStructuralIdentity()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("set-value", _ =>
+        {
+            host.Trees[DoTestHost.MainHwnd] = "[" + DoTestHost.Element("Edit", "Document name", "edt-docname-7777", value: "Draft") + "]";
+            return ScriptedWinAppClient.Ok($$"""{"elementId":"edt-docname-cccc","hwnd":{{DoTestHost.MainHwnd}} }""");
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session,
+            new DoRequest("set-value", "edt-docname-cccc", "Draft", ["value:edt-docname-cccc=Draft"], TimeoutMs: 200),
+            CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.True(result.Expect!.Met);
+        Assert.True(result.Expect.RefStale);
+    }
+
+    [Fact]
+    public async Task Invoke_RecreatedControl_StaysUnmet_WhenStructuralIdentityIsAmbiguous()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            host.Trees[DoTestHost.MainHwnd] = TreeWithAutosave(("chk-autosave-9999", "On"), ("chk-autosave-8888", "On"));
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session,
+            new DoRequest("invoke", "chk-autosave-dddd", null, ["toggle:chk-autosave-dddd=on"], TimeoutMs: 200),
+            CancellationToken.None);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.False(result.Expect!.Met);
+        Assert.False(result.Expect.RefStale);
+        Assert.Equal(["toggle:chk-autosave-dddd=on"], result.Expect.Unmet);
+        Assert.DoesNotContain(result.Warnings, warning => warning.Contains("structural identity", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -193,6 +309,8 @@ public sealed class DoServiceTests
         Assert.Equal(DoTestHost.PopupHwnd, result.Target.Hwnd);
         Assert.Equal(["ui", "set-value", "edt-author-1111", "Draft", "-w", DoTestHost.PopupHwnd.ToString(), "--json"], Assert.Single(host.Client.CallsTo("set-value")));
         Assert.True(result.Expect!.Met);
+        Assert.False(result.Expect.RefStale);
+        Assert.Empty(result.Expect.PreSatisfied);
         Assert.Contains(result.Diff.Top, row => row is { Kind: "changed", Ref: "edt-author-1111", Field: "value", To: "Draft" });
     }
 
@@ -255,6 +373,48 @@ public sealed class DoServiceTests
         Assert.Equal(1, result.Diff.WindowsRemoved);
         Assert.Contains(host.Client.CallsTo("inspect"), call => ScriptedWinAppClient.HwndOf(call) == DoTestHost.MainHwnd);
     }
+
+    [Fact]
+    public async Task Digest_ChangedRowsConsumeMaxBeforeOrdinaryAddedRows()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            host.Trees[DoTestHost.MainHwnd] = "[" + string.Join(',',
+                DoTestHost.Element("Text", "Status one", "txt-status-1111"),
+                DoTestHost.Element("Text", "Status two", "txt-status-2222"),
+                DoTestHost.Element("Text", "Status three", "txt-status-3333"),
+                DoTestHost.Element("MenuItem", "Settings", "mnu-settings-aaaa", automationId: "SettingsId"),
+                DoTestHost.Element("Button", "Save", "btn-save-bbbb"),
+                DoTestHost.Element("Edit", "Document name", "edt-docname-cccc", value: ""),
+                DoTestHost.Element("CheckBox", "Autosave", "chk-autosave-dddd", toggleState: "On")) + "]";
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session,
+            new DoRequest("invoke", "chk-autosave-dddd", null, ["toggle:chk-autosave-dddd=on"], MaxDiffRows: 2),
+            CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(3, result.Diff.Added);
+        Assert.Equal(1, result.Diff.Changed);
+        Assert.True(result.Diff.Truncated);
+        Assert.Equal(2, result.Diff.Top.Count);
+        Assert.Equal("changed", result.Diff.Top[0].Kind);
+        Assert.Equal("chk-autosave-dddd", result.Diff.Top[0].Ref);
+        Assert.Equal("added", result.Diff.Top[1].Kind);
+    }
+
+    /// <summary>The default tree with its Autosave checkbox replaced by re-created peers (new selectors, same structure).</summary>
+    private static string TreeWithAutosave(params (string Selector, string ToggleState)[] checkboxes) =>
+        "[" + string.Join(',',
+            new[]
+            {
+                DoTestHost.Element("MenuItem", "Settings", "mnu-settings-aaaa", automationId: "SettingsId"),
+                DoTestHost.Element("Button", "Save", "btn-save-bbbb"),
+                DoTestHost.Element("Edit", "Document name", "edt-docname-cccc", value: ""),
+            }.Concat(checkboxes.Select(checkbox => DoTestHost.Element("CheckBox", "Autosave", checkbox.Selector, toggleState: checkbox.ToggleState)))) + "]";
 
     private static string SendKeysJson(long hwnd) =>
         $$"""{"keys":"k","via":"post-message","actionCount":1,"hwnd":{{hwnd}},"warnings":[]}""";

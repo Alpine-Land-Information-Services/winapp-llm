@@ -83,6 +83,62 @@ public sealed class ExpectationTests
         Assert.Null(Expectation.Parse("appears:window:About").ProbeArguments(77, 200));
     }
 
+    [Fact]
+    public void Evaluate_ReResolvesRecreatedRefByUniqueStructuralIdentity()
+    {
+        var before = Snapshot(
+            [Window(10, "Main")],
+            [Element("chk-auto-1111", "CheckBox", "Autosave", toggleState: "Off"), Element("edt-name-1111", "Edit", "Name", value: "")]);
+        var after = Snapshot(
+            [Window(10, "Main")],
+            [Element("chk-auto-2222", "CheckBox", "Autosave", toggleState: "On"), Element("edt-name-2222", "Edit", "Name", value: " Draft ")]);
+
+        Assert.Equal(new ExpectationOutcome(true, true, "chk-auto-2222"), Expectation.Parse("toggle:chk-auto-1111=on").Evaluate(before, after));
+        Assert.Equal(new ExpectationOutcome(false, true, "chk-auto-2222"), Expectation.Parse("toggle:chk-auto-1111=off").Evaluate(before, after));
+        Assert.Equal(new ExpectationOutcome(true, true, "edt-name-2222"), Expectation.Parse("value:edt-name-1111=Draft").Evaluate(before, after));
+    }
+
+    [Fact]
+    public void Evaluate_PrefersTheExactRef_AndReportsRefStaleFalse()
+    {
+        var before = Snapshot([Window(10, "Main")], [Element("chk-auto-1111", "CheckBox", "Autosave", toggleState: "Off")]);
+        var after = Snapshot(
+            [Window(10, "Main")],
+            [Element("chk-auto-1111", "CheckBox", "Autosave", toggleState: "On"), Element("chk-auto-2222", "CheckBox", "Autosave", toggleState: "Off")]);
+
+        Assert.Equal(new ExpectationOutcome(true, false), Expectation.Parse("toggle:chk-auto-1111=on").Evaluate(before, after));
+        Assert.Equal(new ExpectationOutcome(false, false), Expectation.Parse("toggle:chk-auto-1111=off").Evaluate(before, after));
+    }
+
+    [Fact]
+    public void Evaluate_StaysUnmet_WhenStructuralIdentityIsAmbiguousMissingOrUnbound()
+    {
+        var before = Snapshot([Window(10, "Main")], [Element("chk-auto-1111", "CheckBox", "Autosave", toggleState: "Off")]);
+        var toggle = Expectation.Parse("toggle:chk-auto-1111=on");
+        var ambiguous = Snapshot(
+            [Window(10, "Main")],
+            [Element("chk-auto-2222", "CheckBox", "Autosave", toggleState: "On"), Element("chk-auto-3333", "CheckBox", "Autosave", toggleState: "On")]);
+        var missing = Snapshot([Window(10, "Main")], [Element("btn-save", "Button", "Save")]);
+        var otherWindow = Snapshot([Window(10, "Main"), Window(11, "Dialog")], [Element("chk-auto-2222", "CheckBox", "Autosave", toggleState: "On", hwnd: 11)]);
+        var recreated = Snapshot([Window(10, "Main")], [Element("chk-auto-2222", "CheckBox", "Autosave", toggleState: "On")]);
+
+        Assert.Equal(new ExpectationOutcome(false, false), toggle.Evaluate(before, ambiguous));
+        Assert.Equal(new ExpectationOutcome(false, false), toggle.Evaluate(before, missing));
+        Assert.Equal(new ExpectationOutcome(false, false), toggle.Evaluate(before, otherWindow));
+        Assert.Equal(new ExpectationOutcome(false, false), Expectation.Parse("toggle:chk-unknown=on").Evaluate(before, recreated));
+    }
+
+    [Fact]
+    public void Evaluate_NeverReResolvesGoneOrAppears()
+    {
+        var before = Snapshot([Window(10, "Main")], [Element("chk-auto-1111", "CheckBox", "Autosave", toggleState: "Off")]);
+        var recreated = Snapshot([Window(10, "Main")], [Element("chk-auto-2222", "CheckBox", "Autosave", toggleState: "On")]);
+
+        Assert.Equal(new ExpectationOutcome(true, false), Expectation.Parse("gone:chk-auto-1111").Evaluate(before, recreated));
+        Assert.Equal(new ExpectationOutcome(true, false), Expectation.Parse("appears:Autosave").Evaluate(before, recreated));
+        Assert.Equal(new ExpectationOutcome(false, false), Expectation.Parse("appears:window:Dialog").Evaluate(before, recreated));
+    }
+
     private static SnapshotDocument Snapshot(IEnumerable<WindowSnapshot> windows, IEnumerable<ElementSnapshot> elements) =>
         new()
         {
@@ -101,7 +157,8 @@ public sealed class ExpectationTests
         string? name,
         string? automationId = null,
         string? value = null,
-        string? toggleState = null) =>
+        string? toggleState = null,
+        long hwnd = 10) =>
         new()
         {
             Ref = elementRef,
@@ -110,7 +167,7 @@ public sealed class ExpectationTests
             AutomationId = automationId,
             Value = value,
             ToggleState = toggleState,
-            Hwnd = 10,
+            Hwnd = hwnd,
             StructuralKey = $"{type}|{automationId}|{name}",
         };
 }

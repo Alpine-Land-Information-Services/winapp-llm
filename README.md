@@ -10,7 +10,7 @@ delivery. `winapp-llm` adds the workflow an LLM needs during development:
 - a session pinned to one PID and main HWND;
 - full UI snapshots kept on disk instead of copied into model context;
 - small `find` and `read` results;
-- selector-first, field-level UI diffs;
+- selector-first, field-level UI diffs that suppress RuntimeId-only churn;
 - one atomic `do` transaction: snapshot, action, wait, snapshot, diff;
 - explicit safety gates for real mouse and keyboard input;
 - an NDJSON evidence trail that can be attached to an issue.
@@ -38,10 +38,10 @@ captured before another reasoning round can dismiss them.
 
 ## Install winapp-llm
 
-On Windows 10 19041 or newer, install the pinned v0.1.1 release from PowerShell:
+On Windows 10 19041 or newer, install the pinned v0.2.1 release from PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/Alpine-Land-Information-Services/winapp-llm/v0.1.1/install.ps1 | iex
+irm https://raw.githubusercontent.com/Alpine-Land-Information-Services/winapp-llm/v0.2.1/install.ps1 | iex
 ```
 
 The installer downloads and verifies the self-contained `win-x64` release,
@@ -51,7 +51,7 @@ current-process `PATH`, and runs `winapp-llm doctor`. If Microsoft `winapp` is
 not already available, the installer obtains it through WinGet. It does not
 require administrator access, npm, or a .NET installation.
 
-For a manual installation, download `winapp-llm-v0.1.1-win-x64.zip` from the
+For a manual installation, download `winapp-llm-v0.2.1-win-x64.zip` from the
 [latest GitHub release](https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/latest),
 extract it, put the directory on `PATH`, and install Microsoft `winapp` 0.6.1
 or newer if needed:
@@ -109,6 +109,18 @@ winapp-llm read x85DC5159F260AF0CEEFAF2D98EB7151A `
     -s $session --props ExpandCollapseState,IsEnabled
 ```
 
+Once a snapshot exists, `find` searches that disk-resident state locally,
+including element values such as value-backed grid cells. This avoids another
+UIA walk and makes controls with empty or synthetic names discoverable. Run
+`snap` first when the application may have changed outside `winapp-llm`; before
+the first snapshot, `find` falls back to a fresh upstream search. An empty
+search is a successful result with `matches: []`.
+
+If a selector was re-created between `find` and `read`, `read` makes one
+bounded attempt to rebind it through the latest saved snapshot and a fresh
+search. A successful retry returns the new `ref` plus `reboundFrom`; ambiguous
+matches are never guessed.
+
 Perform an action with a verifiable outcome:
 
 ```powershell
@@ -119,6 +131,10 @@ winapp-llm do invoke <button-selector> -s $session --expect 'appears:Saved'
 
 Prefer `--expect` whenever the intended result is known. Without it, `do` must
 take at least two additional scoped snapshots to detect a stable UI state.
+`value:<ref>=...` verifies the value itself, not framework-specific side
+effects: UIA ValuePattern may not raise the same KeyDown/TextChanged path as a
+user. For search, filtering, or validation scenarios, also expect the resulting
+UI state and use `keys` when actual text-input events are required.
 
 Compare stored snapshots or locate the evidence log:
 
@@ -130,6 +146,11 @@ winapp-llm session log -s $session
 Every successful command writes one compact JSON value to stdout. Operational
 errors also use JSON and stable error codes. Full snapshot and image artifacts
 remain under `%LOCALAPPDATA%\winapp-llm\sessions\<session-id>\`.
+
+Diff output spends its `--max` budget on field changes before added or removed
+peers. Re-created selectors are treated as identity metadata, not as visible UI
+changes; a position-stable sibling fallback pairs unnamed controls only when it
+can do so without guessing.
 
 ## Safety
 

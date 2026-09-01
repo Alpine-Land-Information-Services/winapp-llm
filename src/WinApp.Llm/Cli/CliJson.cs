@@ -68,6 +68,8 @@ internal static class CliJson
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(max, 1);
         var remaining = max;
+        var changed = diff.Changed.Take(remaining).ToArray();
+        remaining -= changed.Length;
         var added = diff.Added.Take(remaining).Select(Element).ToArray();
         remaining -= added.Length;
         var removed = diff.Removed.Take(remaining).Select(item => new
@@ -75,8 +77,6 @@ internal static class CliJson
             element = Element(item.Element),
             unrealized = item.Unrealized,
         }).ToArray();
-        remaining -= removed.Length;
-        var changed = diff.Changed.Take(remaining).ToArray();
         var emitted = added.Length + removed.Length + changed.Length;
         return new
         {

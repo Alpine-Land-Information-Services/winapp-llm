@@ -260,12 +260,15 @@ internal sealed class SnapshotService
         }
     }
 
-    private static string BuildStructuralKey(
+    internal static string BuildStructuralKey(
         string type,
         string? automationId,
         string? name,
-        IReadOnlyList<string> ancestorPath) =>
-        string.Join('\u001f', [type, automationId ?? "", name ?? "", string.Join('>', ancestorPath)]);
+        IReadOnlyList<string> ancestorPath)
+    {
+        var stableName = string.IsNullOrWhiteSpace(automationId) ? name : null;
+        return string.Join('\u001f', [type, automationId ?? "", stableName ?? "", string.Join('>', ancestorPath)]);
+    }
 
     private static string BuildPathSegment(ElementSnapshot element) =>
         $"{element.Type}:{element.AutomationId ?? element.Name ?? "?"}";

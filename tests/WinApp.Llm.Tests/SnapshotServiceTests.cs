@@ -75,6 +75,23 @@ public sealed class SnapshotServiceTests : IDisposable
         Assert.Equal(first.ContentHash, second.ContentHash);
     }
 
+    [Fact]
+    public void BuildStructuralKey_UsesAutomationIdInsteadOfVolatileName()
+    {
+        var before = SnapshotService.BuildStructuralKey(
+            "TreeItem",
+            "Visibility",
+            "Row 1, Visibility: AlwaysOn",
+            ["Window:Demo", "TreeItem:Row1"]);
+        var after = SnapshotService.BuildStructuralKey(
+            "TreeItem",
+            "Visibility",
+            "Row 1, Visibility: AlwaysOff",
+            ["Window:Demo", "TreeItem:Row1"]);
+
+        Assert.Equal(before, after);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root))

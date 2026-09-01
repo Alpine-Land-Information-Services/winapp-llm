@@ -76,8 +76,13 @@ internal sealed class DoctorService
         var schemaVersion = schema.RootElement.TryGetProperty("schemaVersion", out var schemaVersionElement)
             ? schemaVersionElement.ToString()
             : "unknown";
-        return new DoctorReport(version.ToString(), schemaVersion, RequiredUiCommands);
+        var appVersion = typeof(DoctorService).Assembly.GetName().Version?.ToString(3) ?? "unknown";
+        return new DoctorReport(appVersion, version.ToString(), schemaVersion, RequiredUiCommands);
     }
 }
 
-internal sealed record DoctorReport(string WinappVersion, string CliSchemaVersion, IReadOnlyList<string> RequiredCommands);
+internal sealed record DoctorReport(
+    string WinappLlmVersion,
+    string WinappVersion,
+    string CliSchemaVersion,
+    IReadOnlyList<string> RequiredCommands);

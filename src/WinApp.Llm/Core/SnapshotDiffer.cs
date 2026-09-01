@@ -27,10 +27,17 @@ internal static class SnapshotDiffer
             element => element.StructuralKey,
             StringComparer.Ordinal,
             pairs);
+        PairUnique(
+            unmatchedBefore,
+            unmatchedAfter,
+            BuildPositionKey,
+            StringComparer.Ordinal,
+            pairs);
 
         var changes = pairs
             .SelectMany(pair => Compare(pair.Before, pair.After, options.IncludeGeometry))
-            .OrderBy(change => change.Ref, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(change => ChangePriority(change.Field))
+            .ThenBy(change => change.Ref, StringComparer.OrdinalIgnoreCase)
             .ThenBy(change => change.Field, StringComparer.Ordinal)
             .ToList();
         var added = unmatchedAfter
@@ -83,12 +90,39 @@ internal static class SnapshotDiffer
         }
     }
 
+    private static string BuildPositionKey(ElementSnapshot element) =>
+        string.Join('\u001f',
+        [
+            element.Hwnd.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            element.Type,
+            element.AutomationId ?? "",
+            element.ClassName ?? "",
+            element.ParentType ?? "",
+            string.Join('>', element.AncestorPath),
+            element.Bounds is { Length: >= 2 }
+                ? element.Bounds[0].ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                : "",
+            element.Bounds is { Length: >= 2 }
+                ? element.Bounds[1].ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                : "",
+        ]);
+
+    private static int ChangePriority(string field) => field switch
+    {
+        "value" => 0,
+        "toggleState" => 1,
+        "expandState" => 2,
+        "enabled" => 3,
+        "offscreen" => 4,
+        "name" => 5,
+        _ => 6,
+    };
+
     private static IEnumerable<ElementFieldChange> Compare(
         ElementSnapshot before,
         ElementSnapshot after,
         bool includeGeometry)
     {
-        foreach (var change in Changed(before, after, "ref", before.Ref, after.Ref)) yield return change;
         foreach (var change in Changed(before, after, "type", before.Type, after.Type)) yield return change;
         foreach (var change in Changed(before, after, "name", before.Name, after.Name)) yield return change;
         foreach (var change in Changed(before, after, "automationId", before.AutomationId, after.AutomationId)) yield return change;

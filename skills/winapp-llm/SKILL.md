@@ -1,6 +1,6 @@
 ---
 name: winapp-llm
-description: Investigate and verify running Windows desktop application UIs with compact, stateful before/action/after evidence. Use for live issue reproduction and development-time UI checks before a permanent UI integration test is justified.
+description: Investigate and verify a running Windows desktop application's UI (UIA) through the winapp-llm CLI with compact, stateful before/action/after evidence. Use when asked to reproduce or verify a UI bug live, find or read controls, invoke/click/set a value and prove the result, or capture UI screenshots in a running Windows app before a permanent FlaUI/WinAppDriver test is justified. Not for web pages or for writing the permanent test itself.
 ---
 
 # Investigate Windows UI with winapp-llm
@@ -10,7 +10,8 @@ UIA trees and screenshots on disk and returns bounded JSON digests to the model.
 
 ## Start
 
-1. Run `winapp-llm doctor` once per environment.
+1. Run `winapp-llm doctor` once per environment. If the command is not on PATH
+   in the current shell, use `%LOCALAPPDATA%\Programs\winapp-llm\winapp-llm.exe`.
 2. Identify the exact application PID.
 3. Run `winapp-llm session open --pid <pid>` and retain its session ID.
 4. Pass `-s <id>` on later commands or set `WINAPP_LLM_SESSION`.
@@ -21,7 +22,9 @@ unless targeted commands cannot answer the question.
 
 ## Investigation loop
 
-- `find <text> --max 10` returns current compact matches and upstream selectors.
+- `find <text>` returns compact matches and selectors. After `snap` or
+  `do`, it searches the latest disk-resident snapshot (including element
+  values); run `snap` first if the UI may have changed outside the tool.
 - `read <ref> --props Value,ToggleState` reads only the facts needed.
 - `do <action> <ref> --expect <condition>` is the normal mutation path. It
   captures before and after snapshots, waits or settles, computes a field diff,
@@ -30,20 +33,37 @@ unless targeted commands cannot answer the question.
 - `diff` compares existing snapshots without recapturing the UI.
 - `session log` returns the NDJSON evidence-trail path.
 
+If `read` returns `reboundFrom`, use its returned `ref` for the next command: it
+resolved a re-created peer through a unique fresh match. On
+`stale_ref_not_found` or `stale_ref_ambiguous`, run a narrower `find`; never
+guess among peers. In a bounded diff, field changes are intentionally emitted
+before added or removed peers.
+
 Prefer an explicit expectation. Supported forms include `appears:<text>`,
 `appears:window:<title>`, `gone:<ref>`, `value:<ref>=<text>`, and
-`toggle:<ref>=on|off|indeterminate`. Multiple expectations are ANDed.
+`toggle:<ref>=on|off|indeterminate`. Pass one clause per `--expect`; multiple
+expectations are ANDed.
 Without an expectation, settling requires at least two extra scoped snapshots.
 
 Treat `delivered.ok` and `expect.met` as separate facts. Never claim that an
 action worked merely because input was delivered. Report an unmet expectation
-with its after snapshot and diff.
+with its after snapshot and diff. A non-empty `expect.preSatisfied` lists
+clauses that were already true before the action and prove no transition.
+`expect.refStale: true` means the verdict used a re-resolved ref because the
+control was re-created; run `find` again before reusing that ref.
+
+A `value:<ref>=...` expectation proves only the control value. Some frameworks
+do not raise their user-input events when UIA ValuePattern sets a value. If the
+issue depends on search, filtering, validation, or another side effect, also
+expect that resulting UI state; use `keys` with the appropriate transport when
+real key or text-change events are required.
 
 ## Safety
 
 Read-only commands need no UI-input approval. UIA actions are logged. Commands
-that use real mouse or `SendInput` refuse to start without `--allow-input`.
-Before adding that flag:
+that use real mouse or `SendInput` refuse to start without `--allow-input`;
+only `do click` and `do keys --via send-input` are such commands, and `invoke`,
+`set-value`, and post-message `keys` never need the flag. Before adding it:
 
 1. Tell the user the exact interactive scope.
 2. Warn that mouse or keyboard control is temporary.

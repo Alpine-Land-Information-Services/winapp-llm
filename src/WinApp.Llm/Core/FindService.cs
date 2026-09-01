@@ -36,6 +36,11 @@ internal sealed class FindService
             var scoped = await _snapshots.TakeAsync(session, scope, persist: false, cancellationToken).ConfigureAwait(false);
             candidates = scoped.Elements;
         }
+        else if (_store.GetLatestSnapshotNumber(session) is { } latestNumber)
+        {
+            var latest = await _store.LoadSnapshotAsync(session, latestNumber, cancellationToken).ConfigureAwait(false);
+            candidates = latest.Elements;
+        }
         else
         {
             var scanLimit = Math.Min(Math.Max(options.MaxResults * 10, options.MaxResults + 1), 200);
@@ -52,10 +57,9 @@ internal sealed class FindService
                 ],
                 session.OwnerId,
                 cancellationToken).ConfigureAwait(false);
-            using var document = WinAppJson.ParseSuccess(result, "find");
+            using var document = ParseSearchResult(result);
             candidates = ReadSearchMatches(document.RootElement, session.MainHwnd);
             upstreamHasMore = WinAppJson.GetBoolean(document.RootElement, "hasMore");
-            await EnrichFromLatestSnapshotAsync(session, candidates, cancellationToken).ConfigureAwait(false);
         }
 
         var filtered = candidates
@@ -90,34 +94,34 @@ internal sealed class FindService
         return await _store.LoadSnapshotAsync(session, latestNumber, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task EnrichFromLatestSnapshotAsync(
-        SessionDocument session,
-        IEnumerable<ElementSnapshot> candidates,
-        CancellationToken cancellationToken)
+    private static JsonDocument ParseSearchResult(WinAppResult result)
     {
-        var latestNumber = _store.GetLatestSnapshotNumber(session);
-        if (latestNumber is null)
+        if (result.Succeeded)
         {
-            return;
+            return WinAppJson.ParseSuccess(result, "find");
         }
 
-        var latest = await _store.LoadSnapshotAsync(session, latestNumber.Value, cancellationToken).ConfigureAwait(false);
-        var byRef = latest.ElementsByRef;
-        foreach (var candidate in candidates)
+        try
         {
-            if (!byRef.TryGetValue(candidate.Ref, out var existing))
+            var document = JsonDocument.Parse(result.StandardOutput);
+            if (document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("matches", out var matches)
+                && matches.ValueKind == JsonValueKind.Array)
             {
-                continue;
+                return document;
             }
 
-            candidate.Hwnd = existing.Hwnd;
-            candidate.AncestorPath = existing.AncestorPath;
-            candidate.StructuralKey = existing.StructuralKey;
-            candidate.ParentType = existing.ParentType;
+            document.Dispose();
         }
+        catch (JsonException)
+        {
+            // ParseSuccess below reports the upstream diagnostic in the standard envelope.
+        }
+
+        return WinAppJson.ParseSuccess(result, "find");
     }
 
-    private static List<ElementSnapshot> ReadSearchMatches(JsonElement root, long defaultHwnd)
+    internal static List<ElementSnapshot> ReadSearchMatches(JsonElement root, long defaultHwnd)
     {
         if (!root.TryGetProperty("matches", out var matches) || matches.ValueKind != JsonValueKind.Array)
         {
@@ -157,7 +161,7 @@ internal sealed class FindService
                 : null,
             Hwnd = defaultHwnd,
             AncestorPath = path,
-            StructuralKey = string.Join('\u001f', [type, automationId ?? "", name ?? "", string.Join('>', path)]),
+            StructuralKey = SnapshotService.BuildStructuralKey(type, automationId, name, path),
             InvokableAncestorRef = source.TryGetProperty("invokableAncestor", out var ancestor)
                 ? WinAppJson.GetString(ancestor, "selector")
                 : null,
@@ -169,8 +173,10 @@ internal sealed class FindService
         return exact
             ? string.Equals(element.Name, query, StringComparison.OrdinalIgnoreCase)
               || string.Equals(element.AutomationId, query, StringComparison.OrdinalIgnoreCase)
+              || string.Equals(element.Value, query, StringComparison.OrdinalIgnoreCase)
             : element.Name?.Contains(query, StringComparison.OrdinalIgnoreCase) == true
               || element.AutomationId?.Contains(query, StringComparison.OrdinalIgnoreCase) == true
+              || element.Value?.Contains(query, StringComparison.OrdinalIgnoreCase) == true
               || element.Type.Contains(query, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -178,12 +184,14 @@ internal sealed class FindService
     {
         var score = 0;
         if (string.Equals(element.Name, query, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(element.AutomationId, query, StringComparison.OrdinalIgnoreCase))
+            || string.Equals(element.AutomationId, query, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(element.Value, query, StringComparison.OrdinalIgnoreCase))
         {
             score += 100;
         }
         else if (element.Name?.StartsWith(query, StringComparison.OrdinalIgnoreCase) == true
-                 || element.AutomationId?.StartsWith(query, StringComparison.OrdinalIgnoreCase) == true)
+                 || element.AutomationId?.StartsWith(query, StringComparison.OrdinalIgnoreCase) == true
+                 || element.Value?.StartsWith(query, StringComparison.OrdinalIgnoreCase) == true)
         {
             score += 40;
         }

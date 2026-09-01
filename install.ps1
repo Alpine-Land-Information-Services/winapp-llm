@@ -4,9 +4,9 @@
 
     $ErrorActionPreference = 'Stop'
 
-    $version = '0.1.1'
-    $releaseUrl = 'https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/download/v0.1.1/winapp-llm-v0.1.1-win-x64.zip'
-    $expectedHash = '10B26E1C4F6AA18B94FA9B51236EEC2954E46A22C198E4E6059ABF35AD887626'
+    $version = '0.2.1'
+    $releaseUrl = 'https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/download/v0.2.1/winapp-llm-v0.2.1-win-x64.zip'
+    $expectedHash = 'CCDD42178D7337457F5A23304BFB67B4799F1A9A55874080BDC12583E98A7305'
     $installDirectory = Join-Path $env:LOCALAPPDATA 'Programs\winapp-llm'
     $temporaryDirectory = $null
     $originalSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol

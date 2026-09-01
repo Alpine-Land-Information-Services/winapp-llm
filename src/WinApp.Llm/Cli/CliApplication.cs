@@ -48,6 +48,7 @@ internal static class CliApplication
                 var report = await runtime.Doctor.CheckAsync(cancellationToken).ConfigureAwait(false);
                 return new Dictionary<string, object?>
                 {
+                    ["winappLlmVersion"] = report.WinappLlmVersion,
                     ["winappVersion"] = report.WinappVersion,
                     ["cliSchemaVersion"] = report.CliSchemaVersion,
                     ["requiredCommands"] = report.RequiredCommands,
@@ -61,15 +62,13 @@ internal static class CliApplication
         var command = new Command("session", "Open or inspect a pinned UI investigation session.");
 
         var open = new Command("open", "Pin a running process and its main HWND.");
-        var pid = new Option<int?>("--pid") { Description = "Running process ID to pin." };
+        var pid = new Option<int>("--pid") { Description = "Running process ID to pin.", Required = true };
         open.Options.Add(pid);
         open.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
             "session.open",
             async () =>
             {
-                var processId = parseResult.GetValue(pid)
-                    ?? throw new WinAppLlmException("invalid_arguments", "--pid is required.", null, 2);
-                var session = await runtime.Sessions.OpenByPidAsync(processId, cancellationToken).ConfigureAwait(false);
+                var session = await runtime.Sessions.OpenByPidAsync(parseResult.GetValue(pid), cancellationToken).ConfigureAwait(false);
                 return SessionFields(session);
             }).ConfigureAwait(false));
         command.Subcommands.Add(open);
@@ -256,12 +255,18 @@ internal static class CliApplication
                     propertyNames,
                     parseResult.GetValue(text),
                     cancellationToken).ConfigureAwait(false);
-                return new Dictionary<string, object?>
+                var fields = new Dictionary<string, object?>
                 {
                     ["session"] = session.Id,
                     ["ref"] = result.Ref,
                     ["data"] = result.Data,
                 };
+                if (result.ReboundFrom is not null)
+                {
+                    fields["reboundFrom"] = result.ReboundFrom;
+                }
+
+                return fields;
             }).ConfigureAwait(false));
         return command;
     }
@@ -305,10 +310,9 @@ internal static class CliApplication
         var sessionOption = SessionOption();
         var expect = new Option<string[]>("--expect")
         {
-            Description = "Repeatable verification clause; all clauses must be true.",
-            AllowMultipleArgumentsPerToken = true,
+            Description = "One clause per --expect; repeat for more, all must hold. Forms: appears:<text> | appears:window:<title> | gone:<ref> | value:<ref>=<text> | toggle:<ref>=on|off|indeterminate",
         };
-        var timeout = new Option<int>("--timeout") { Description = "Expectation timeout in milliseconds.", DefaultValueFactory = _ => 5000 };
+        var timeout = new Option<int>("--timeout") { Description = "Milliseconds to wait for --expect clauses; without --expect the settle wait is min(--timeout, 1500).", DefaultValueFactory = _ => 5000 };
         var allowInput = new Option<bool>("--allow-input") { Description = "Assert that the user approved real mouse or SendInput control." };
         var via = new Option<string>("--via") { Description = "Key transport: post-message or send-input.", DefaultValueFactory = _ => "post-message" };
         var max = new Option<int>("--max") { Description = "Maximum diff rows in stdout.", DefaultValueFactory = _ => 20 };
@@ -321,7 +325,11 @@ internal static class CliApplication
         command.Options.Add(sessionOption);
         command.Options.Add(expect);
         command.Options.Add(timeout);
-        command.Options.Add(allowInput);
+        if (action is "click" or "keys")
+        {
+            command.Options.Add(allowInput);
+        }
+
         command.Options.Add(max);
         command.SetAction(async (parseResult, cancellationToken) =>
         {
@@ -336,7 +344,7 @@ internal static class CliApplication
                     valueValue,
                     parseResult.GetValue(expect) ?? [],
                     parseResult.GetValue(timeout),
-                    parseResult.GetValue(allowInput),
+                    action is "click" or "keys" && parseResult.GetValue(allowInput),
                     action == "keys" ? parseResult.GetValue(via) ?? "post-message" : "post-message",
                     parseResult.GetValue(max)),
                 cancellationToken).ConfigureAwait(false);
@@ -555,7 +563,7 @@ internal static class CliApplication
             Snapshots = new SnapshotService(Client, Store, Targets);
             Doctor = new DoctorService(Client);
             Find = new FindService(Client, Store, Snapshots);
-            Read = new ReadService(Client, Targets);
+            Read = new ReadService(Client, Targets, Store);
             Shots = new ShotService(Client, Store);
             Do = new DoService(Client, Store, Snapshots, Shots);
         }

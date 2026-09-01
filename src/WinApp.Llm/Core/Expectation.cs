@@ -12,6 +12,12 @@ internal enum ExpectationKind
 }
 
 /// <summary>
+/// Final verdict for one clause. <see cref="RefStale"/> is true when the clause's ref was gone from the after
+/// snapshot and the bound element was re-resolved through its unique structural identity as <see cref="ResolvedRef"/>.
+/// </summary>
+internal readonly record struct ExpectationOutcome(bool Met, bool RefStale, string? ResolvedRef = null);
+
+/// <summary>
 /// One <c>--expect</c> clause: <c>appears:&lt;text&gt;</c>, <c>appears:window:&lt;title&gt;</c>,
 /// <c>gone:&lt;ref&gt;</c>, <c>value:&lt;ref&gt;=&lt;value&gt;</c>, <c>toggle:&lt;ref&gt;=on|off|indeterminate</c>.
 /// Final truth is always evaluated against a snapshot; <see cref="ProbeArguments"/> only drives waiting.
@@ -58,14 +64,32 @@ internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text
             case ExpectationKind.Gone:
                 return !snapshot.ElementsByRef.ContainsKey(Ref!);
             case ExpectationKind.Value:
-                return snapshot.ElementsByRef.TryGetValue(Ref!, out var valued)
-                    && string.Equals(valued.Value?.Trim(), Value!.Trim(), StringComparison.Ordinal);
             case ExpectationKind.Toggle:
-                return snapshot.ElementsByRef.TryGetValue(Ref!, out var toggled)
-                    && string.Equals(toggled.ToggleState, Value, StringComparison.OrdinalIgnoreCase);
+                return snapshot.ElementsByRef.TryGetValue(Ref!, out var element) && Matches(element);
             default:
                 return false;
         }
+    }
+
+    /// <summary>
+    /// Final truth against the after snapshot. <c>value:</c> and <c>toggle:</c> are bound to the element the ref
+    /// addressed in the before snapshot: the exact ref wins when it still exists; when the control was re-created
+    /// the bound element is re-resolved by its unique (hwnd, structuralKey). An ambiguous or missing structural
+    /// match stays unmet. Other kinds are never re-resolved.
+    /// </summary>
+    public ExpectationOutcome Evaluate(SnapshotDocument before, SnapshotDocument after)
+    {
+        ArgumentNullException.ThrowIfNull(before);
+        ArgumentNullException.ThrowIfNull(after);
+        if (Kind is not (ExpectationKind.Value or ExpectationKind.Toggle) || after.ElementsByRef.ContainsKey(Ref!))
+        {
+            return new ExpectationOutcome(IsMet(after), RefStale: false);
+        }
+
+        var resolved = ResolveByStructure(before, after);
+        return resolved is null
+            ? new ExpectationOutcome(Met: false, RefStale: false)
+            : new ExpectationOutcome(Matches(resolved), RefStale: true, resolved.Ref);
     }
 
     /// <summary>Upstream <c>wait-for</c> arguments that poll this clause in-process, or null when only window discovery can answer it.</summary>
@@ -120,6 +144,40 @@ internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text
         };
         return new Expectation(kind, clause, elementRef, elementRef, toggle);
     }
+
+    private ElementSnapshot? ResolveByStructure(SnapshotDocument before, SnapshotDocument after)
+    {
+        if (!before.ElementsByRef.TryGetValue(Ref!, out var bound))
+        {
+            return null;
+        }
+
+        ElementSnapshot? match = null;
+        foreach (var candidate in after.Elements)
+        {
+            if (candidate.Hwnd != bound.Hwnd
+                || !string.Equals(candidate.StructuralKey, bound.StructuralKey, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (match is not null)
+            {
+                return null;
+            }
+
+            match = candidate;
+        }
+
+        return match;
+    }
+
+    private bool Matches(ElementSnapshot element) => Kind switch
+    {
+        ExpectationKind.Value => string.Equals(element.Value?.Trim(), Value!.Trim(), StringComparison.Ordinal),
+        ExpectationKind.Toggle => string.Equals(element.ToggleState, Value, StringComparison.OrdinalIgnoreCase),
+        _ => false,
+    };
 
     private static bool Contains(string? haystack, string needle) =>
         haystack is not null && haystack.Contains(needle, StringComparison.OrdinalIgnoreCase);

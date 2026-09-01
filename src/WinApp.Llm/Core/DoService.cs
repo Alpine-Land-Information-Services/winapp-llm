@@ -52,7 +52,12 @@ internal sealed record DoSnapshotRef(int Snap, int Elements, int Windows);
 
 internal sealed record DoDelivery(bool Ok, string Via, string? Code, string? Message, IReadOnlyList<string> Warnings);
 
-internal sealed record DoExpectResult(bool Met, int WaitedMs, IReadOnlyList<string> Unmet);
+internal sealed record DoExpectResult(
+    bool Met,
+    int WaitedMs,
+    IReadOnlyList<string> Unmet,
+    IReadOnlyList<string> PreSatisfied,
+    bool RefStale);
 
 internal sealed record DoSettleResult(bool Stable, int WaitedMs);
 
@@ -186,6 +191,8 @@ internal sealed partial class DoService
                 deliveredOk = delivered.Ok,
                 via = delivered.Via,
                 expectMet = expect?.Met,
+                preSatisfied = expect?.PreSatisfied.Count,
+                refStale = expect?.RefStale,
                 waitedMs = expect?.WaitedMs ?? settle?.WaitedMs,
                 added = diff.Added.Count,
                 removed = diff.Removed.Count,
@@ -255,8 +262,13 @@ internal sealed partial class DoService
         int timeoutMs,
         CancellationToken cancellationToken)
     {
-        var stopwatch = Stopwatch.StartNew();
         var pending = expectations.Where(expectation => !expectation.IsMet(before)).ToList();
+        if (pending.Count == 0)
+        {
+            return 0;
+        }
+
+        var stopwatch = Stopwatch.StartNew();
         var knownWindows = before.Windows.Select(window => window.Hwnd).ToHashSet();
         var beforeByRef = before.ElementsByRef;
 
@@ -410,19 +422,31 @@ internal sealed partial class DoService
         ICollection<string> warnings)
     {
         var unmet = new List<string>();
+        var preSatisfied = new List<string>();
+        var refStale = false;
         foreach (var expectation in expectations)
         {
-            if (!expectation.IsMet(after))
+            var outcome = expectation.Evaluate(before, after);
+            if (!outcome.Met)
             {
                 unmet.Add(expectation.Raw);
             }
-            else if (expectation.IsMet(before))
+
+            if (outcome.RefStale)
             {
-                warnings.Add($"'{expectation.Raw}' was already true before the action.");
+                refStale = true;
+                warnings.Add(
+                    $"'{expectation.Raw}': ref '{expectation.Ref}' was re-created by the action; evaluated through its structural identity as '{outcome.ResolvedRef}'. Re-run find before reusing the ref.");
+            }
+
+            if (expectation.IsMet(before))
+            {
+                preSatisfied.Add(expectation.Raw);
+                warnings.Add($"'{expectation.Raw}' was already true before the action and does not prove a transition.");
             }
         }
 
-        return new DoExpectResult(unmet.Count == 0, waitedMs, unmet);
+        return new DoExpectResult(unmet.Count == 0, waitedMs, unmet, preSatisfied, refStale);
     }
 
     private static string? DetectConfirmationPause(SnapshotDiff diff, SnapshotDocument after)
@@ -442,8 +466,8 @@ internal sealed partial class DoService
     {
         var rows = diff.Windows.Added
             .Select(window => new DoDiffRow("window-added", window.Hwnd.ToString(CultureInfo.InvariantCulture), "Window", window.Title, window.Hwnd, null, null, null, null))
-            .Concat(diff.Added.Select(element => new DoDiffRow("added", element.Ref, element.Type, element.Name, element.Hwnd, null, null, null, null)))
             .Concat(diff.Changed.Select(change => new DoDiffRow("changed", change.Ref, change.Type, change.Name, null, change.Field, change.From, change.To, null)))
+            .Concat(diff.Added.Select(element => new DoDiffRow("added", element.Ref, element.Type, element.Name, element.Hwnd, null, null, null, null)))
             .Concat(diff.Windows.Removed.Select(window => new DoDiffRow("window-removed", window.Hwnd.ToString(CultureInfo.InvariantCulture), "Window", window.Title, window.Hwnd, null, null, null, null)))
             .Concat(diff.Removed.Select(removed => new DoDiffRow("removed", removed.Element.Ref, removed.Element.Type, removed.Element.Name, removed.Element.Hwnd, null, null, null, removed.Unrealized ? true : null)));
         return new DoDiffDigest

@@ -1,0 +1,574 @@
+using System.CommandLine;
+using WinApp.Llm.Core;
+
+namespace WinApp.Llm.Cli;
+
+internal static class CliApplication
+{
+    public static async Task<int> RunAsync(string[] args, CancellationToken cancellationToken)
+    {
+        var runtime = new Runtime();
+        var root = BuildRoot(runtime);
+        var parseResult = root.Parse(args);
+        if (parseResult.Errors.Count > 0)
+        {
+            return CliJson.WriteError(
+                args.FirstOrDefault() ?? "parse",
+                new WinAppLlmException(
+                    "invalid_arguments",
+                    string.Join(" ", parseResult.Errors.Select(error => error.Message)),
+                    "Run winapp-llm --help.",
+                    2));
+        }
+
+        return await parseResult.InvokeAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static RootCommand BuildRoot(Runtime runtime)
+    {
+        var root = new RootCommand("Stateful, context-bounded Windows UI investigation over Microsoft winapp.");
+        root.Subcommands.Add(BuildDoctor(runtime));
+        root.Subcommands.Add(BuildSession(runtime));
+        root.Subcommands.Add(BuildSnap(runtime));
+        root.Subcommands.Add(BuildDiff(runtime));
+        root.Subcommands.Add(BuildFind(runtime));
+        root.Subcommands.Add(BuildRead(runtime));
+        root.Subcommands.Add(BuildDo(runtime));
+        root.Subcommands.Add(BuildShot(runtime));
+        return root;
+    }
+
+    private static Command BuildDoctor(Runtime runtime)
+    {
+        var command = new Command("doctor", "Verify the installed winapp version and command schema.");
+        command.SetAction(async (_, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "doctor",
+            async () =>
+            {
+                var report = await runtime.Doctor.CheckAsync(cancellationToken).ConfigureAwait(false);
+                return new Dictionary<string, object?>
+                {
+                    ["winappVersion"] = report.WinappVersion,
+                    ["cliSchemaVersion"] = report.CliSchemaVersion,
+                    ["requiredCommands"] = report.RequiredCommands,
+                };
+            }).ConfigureAwait(false));
+        return command;
+    }
+
+    private static Command BuildSession(Runtime runtime)
+    {
+        var command = new Command("session", "Open or inspect a pinned UI investigation session.");
+
+        var open = new Command("open", "Pin a running process and its main HWND.");
+        var pid = new Option<int?>("--pid") { Description = "Running process ID to pin." };
+        open.Options.Add(pid);
+        open.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "session.open",
+            async () =>
+            {
+                var processId = parseResult.GetValue(pid)
+                    ?? throw new WinAppLlmException("invalid_arguments", "--pid is required.", null, 2);
+                var session = await runtime.Sessions.OpenByPidAsync(processId, cancellationToken).ConfigureAwait(false);
+                return SessionFields(session);
+            }).ConfigureAwait(false));
+        command.Subcommands.Add(open);
+
+        var show = new Command("show", "Show the pinned target without a UI tree.");
+        var showSession = SessionOption();
+        show.Options.Add(showSession);
+        show.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "session.show",
+            async () =>
+            {
+                var session = await LoadSessionAsync(runtime.Store, parseResult.GetValue(showSession), cancellationToken).ConfigureAwait(false);
+                var target = await runtime.Targets.ValidateAsync(session, cancellationToken).ConfigureAwait(false);
+                var fields = SessionFields(session);
+                fields["currentTitle"] = target.WindowTitle;
+                fields["nextSnapshot"] = session.NextSnapshotNumber;
+                return fields;
+            }).ConfigureAwait(false));
+        command.Subcommands.Add(show);
+
+        var log = new Command("log", "Return the path to the bounded NDJSON evidence trail.");
+        var logSession = SessionOption();
+        log.Options.Add(logSession);
+        log.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "session.log",
+            async () =>
+            {
+                var session = await LoadSessionAsync(runtime.Store, parseResult.GetValue(logSession), cancellationToken).ConfigureAwait(false);
+                return new Dictionary<string, object?>
+                {
+                    ["session"] = session.Id,
+                    ["path"] = Path.Combine(session.Directory, "session.ndjson"),
+                };
+            }).ConfigureAwait(false));
+        command.Subcommands.Add(log);
+        return command;
+    }
+
+    private static Command BuildSnap(Runtime runtime)
+    {
+        var command = new Command("snap", "Persist a full UI snapshot and return only its digest.");
+        var sessionOption = SessionOption();
+        var scope = new Option<string?>("--scope") { Description = "Limit capture to an element subtree from the latest snapshot." };
+        command.Options.Add(sessionOption);
+        command.Options.Add(scope);
+        command.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "snap",
+            async () =>
+            {
+                var session = await LoadSessionAsync(runtime.Store, parseResult.GetValue(sessionOption), cancellationToken).ConfigureAwait(false);
+                SnapshotScope? snapshotScope = null;
+                var scopeRef = parseResult.GetValue(scope);
+                if (!string.IsNullOrWhiteSpace(scopeRef))
+                {
+                    var latestNumber = runtime.Store.GetLatestSnapshotNumber(session)
+                        ?? throw new WinAppLlmException("snapshot_required", "--scope requires an earlier snapshot.", "Run snap without --scope first.", 2);
+                    var latest = await runtime.Store.LoadSnapshotAsync(session, latestNumber, cancellationToken).ConfigureAwait(false);
+                    snapshotScope = runtime.Snapshots.ResolveScope(latest, scopeRef);
+                }
+
+                var snapshot = await runtime.Snapshots.TakeAsync(session, snapshotScope, persist: true, cancellationToken).ConfigureAwait(false);
+                var byType = snapshot.Elements
+                    .GroupBy(element => element.Type, StringComparer.Ordinal)
+                    .OrderByDescending(group => group.Count())
+                    .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+                return new Dictionary<string, object?>
+                {
+                    ["session"] = session.Id,
+                    ["snap"] = snapshot.Number,
+                    ["windows"] = snapshot.Windows.Select(window => new { window.Hwnd, window.Kind, window.Title }).ToArray(),
+                    ["elements"] = snapshot.Elements.Count,
+                    ["byType"] = byType,
+                    ["focused"] = snapshot.Focused,
+                    ["hash"] = snapshot.ContentHash,
+                    ["warnings"] = snapshot.Warnings,
+                    ["file"] = snapshot.File,
+                };
+            }).ConfigureAwait(false));
+        return command;
+    }
+
+    private static Command BuildDiff(Runtime runtime)
+    {
+        var command = new Command("diff", "Compare two disk-resident snapshots without printing either tree.");
+        var sessionOption = SessionOption();
+        var from = new Option<int?>("--from") { Description = "Earlier snapshot number; defaults to the previous snapshot." };
+        var to = new Option<int?>("--to") { Description = "Later snapshot number; defaults to the latest snapshot." };
+        var max = new Option<int>("--max") { Description = "Maximum element rows in stdout.", DefaultValueFactory = _ => 40 };
+        var geometry = new Option<bool>("--geometry") { Description = "Include bounds changes." };
+        command.Options.Add(sessionOption);
+        command.Options.Add(from);
+        command.Options.Add(to);
+        command.Options.Add(max);
+        command.Options.Add(geometry);
+        command.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "diff",
+            async () =>
+            {
+                var session = await LoadSessionAsync(runtime.Store, parseResult.GetValue(sessionOption), cancellationToken).ConfigureAwait(false);
+                var latest = parseResult.GetValue(to) ?? runtime.Store.GetLatestSnapshotNumber(session)
+                    ?? throw new WinAppLlmException("snapshot_required", "No snapshots exist in this session.", "Run snap twice.", 2);
+                var earlier = parseResult.GetValue(from) ?? latest - 1;
+                if (earlier < 1 || earlier == latest)
+                {
+                    throw new WinAppLlmException("invalid_arguments", "diff needs two distinct snapshot numbers.", "Run snap again or pass --from and --to.", 2);
+                }
+
+                var before = await runtime.Store.LoadSnapshotAsync(session, earlier, cancellationToken).ConfigureAwait(false);
+                var after = await runtime.Store.LoadSnapshotAsync(session, latest, cancellationToken).ConfigureAwait(false);
+                var diff = SnapshotDiffer.Compute(before, after, new DiffOptions(parseResult.GetValue(geometry)));
+                return new Dictionary<string, object?>
+                {
+                    ["session"] = session.Id,
+                    ["from"] = earlier,
+                    ["to"] = latest,
+                    ["diff"] = CliJson.Diff(diff, parseResult.GetValue(max)),
+                };
+            }).ConfigureAwait(false));
+        return command;
+    }
+
+    private static Command BuildFind(Runtime runtime)
+    {
+        var command = new Command("find", "Find a small set of current elements; never prints a tree.");
+        var query = new Argument<string>("text") { Description = "Text in Name, AutomationId, or control type." };
+        var sessionOption = SessionOption();
+        var type = new Option<string?>("--type") { Description = "Require one UIA control type." };
+        var exact = new Option<bool>("--exact") { Description = "Require an exact Name or AutomationId match." };
+        var inRef = new Option<string?>("--in") { Description = "Search only inside this ref from the latest snapshot." };
+        var max = new Option<int>("--max") { Description = "Maximum result rows.", DefaultValueFactory = _ => 10 };
+        command.Arguments.Add(query);
+        command.Options.Add(sessionOption);
+        command.Options.Add(type);
+        command.Options.Add(exact);
+        command.Options.Add(inRef);
+        command.Options.Add(max);
+        command.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "find",
+            async () =>
+            {
+                var session = await LoadSessionAsync(runtime.Store, parseResult.GetValue(sessionOption), cancellationToken).ConfigureAwait(false);
+                var result = await runtime.Find.FindAsync(
+                    session,
+                    parseResult.GetRequiredValue(query),
+                    new FindOptions(
+                        parseResult.GetValue(max),
+                        parseResult.GetValue(type),
+                        parseResult.GetValue(exact),
+                        parseResult.GetValue(inRef)),
+                    cancellationToken).ConfigureAwait(false);
+                return new Dictionary<string, object?>
+                {
+                    ["session"] = session.Id,
+                    ["matches"] = result.Matches.Select(CliJson.Element).ToArray(),
+                    ["total"] = result.Total,
+                    ["ambiguous"] = result.Ambiguous,
+                    ["truncated"] = result.Truncated,
+                };
+            }).ConfigureAwait(false));
+        return command;
+    }
+
+    private static Command BuildRead(Runtime runtime)
+    {
+        var command = new Command("read", "Read properties or text for one ref.");
+        var elementRef = new Argument<string>("ref") { Description = "Selector returned by find or diff." };
+        var sessionOption = SessionOption();
+        var properties = new Option<string?>("--props") { Description = "Comma-separated property names." };
+        var text = new Option<bool>("--text") { Description = "Read text/value through winapp get-value." };
+        command.Arguments.Add(elementRef);
+        command.Options.Add(sessionOption);
+        command.Options.Add(properties);
+        command.Options.Add(text);
+        command.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "read",
+            async () =>
+            {
+                var session = await LoadSessionAsync(runtime.Store, parseResult.GetValue(sessionOption), cancellationToken).ConfigureAwait(false);
+                var propertyNames = (parseResult.GetValue(properties) ?? "")
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                var result = await runtime.Read.ReadAsync(
+                    session,
+                    parseResult.GetRequiredValue(elementRef),
+                    propertyNames,
+                    parseResult.GetValue(text),
+                    cancellationToken).ConfigureAwait(false);
+                return new Dictionary<string, object?>
+                {
+                    ["session"] = session.Id,
+                    ["ref"] = result.Ref,
+                    ["data"] = result.Data,
+                };
+            }).ConfigureAwait(false));
+        return command;
+    }
+
+    private static Command BuildDo(Runtime runtime)
+    {
+        var command = new Command("do", "Capture before/action/after evidence and return a bounded verified diff.");
+        command.Subcommands.Add(BuildDoAction(runtime, "invoke", "Invoke one UIA element.", requiresRef: true, valueName: null));
+        command.Subcommands.Add(BuildDoAction(runtime, "set-value", "Set one UIA value.", requiresRef: true, valueName: "value"));
+        command.Subcommands.Add(BuildDoAction(runtime, "keys", "Send keys to the focused or selected element.", requiresRef: false, valueName: "keys"));
+        command.Subcommands.Add(BuildDoAction(runtime, "click", "Click one element with real mouse input.", requiresRef: true, valueName: null));
+        return command;
+    }
+
+    private static Command BuildDoAction(
+        Runtime runtime,
+        string action,
+        string description,
+        bool requiresRef,
+        string? valueName)
+    {
+        var command = new Command(action, description);
+        Argument<string>? elementRef = null;
+        if (requiresRef)
+        {
+            elementRef = new Argument<string>("ref") { Description = "Selector returned by find or diff." };
+            command.Arguments.Add(elementRef);
+        }
+
+        Argument<string>? value = null;
+        if (valueName is not null)
+        {
+            value = new Argument<string>(valueName)
+            {
+                Description = action == "keys" ? "Keys or text to send." : "Value to set.",
+            };
+            command.Arguments.Add(value);
+        }
+
+        var target = new Option<string?>("--target") { Description = "Element ref that receives keys; defaults to the focused element." };
+        var sessionOption = SessionOption();
+        var expect = new Option<string[]>("--expect")
+        {
+            Description = "Repeatable verification clause; all clauses must be true.",
+            AllowMultipleArgumentsPerToken = true,
+        };
+        var timeout = new Option<int>("--timeout") { Description = "Expectation timeout in milliseconds.", DefaultValueFactory = _ => 5000 };
+        var allowInput = new Option<bool>("--allow-input") { Description = "Assert that the user approved real mouse or SendInput control." };
+        var via = new Option<string>("--via") { Description = "Key transport: post-message or send-input.", DefaultValueFactory = _ => "post-message" };
+        var max = new Option<int>("--max") { Description = "Maximum diff rows in stdout.", DefaultValueFactory = _ => 20 };
+        if (action == "keys")
+        {
+            command.Options.Add(target);
+            command.Options.Add(via);
+        }
+
+        command.Options.Add(sessionOption);
+        command.Options.Add(expect);
+        command.Options.Add(timeout);
+        command.Options.Add(allowInput);
+        command.Options.Add(max);
+        command.SetAction(async (parseResult, cancellationToken) =>
+        {
+            var refValue = elementRef is null ? parseResult.GetValue(target) : parseResult.GetRequiredValue(elementRef);
+            var valueValue = value is null ? null : parseResult.GetRequiredValue(value);
+            return await ExecuteDoAsync(
+                runtime,
+                parseResult.GetValue(sessionOption),
+                new DoRequest(
+                    action,
+                    refValue,
+                    valueValue,
+                    parseResult.GetValue(expect) ?? [],
+                    parseResult.GetValue(timeout),
+                    parseResult.GetValue(allowInput),
+                    action == "keys" ? parseResult.GetValue(via) ?? "post-message" : "post-message",
+                    parseResult.GetValue(max)),
+                cancellationToken).ConfigureAwait(false);
+        });
+        return command;
+    }
+
+    private static Command BuildShot(Runtime runtime)
+    {
+        var command = new Command("shot", "Capture compact visual evidence to the session directory.");
+        var elementRef = new Argument<string?>("ref")
+        {
+            Description = "Optional element ref from the latest snapshot.",
+            Arity = ArgumentArity.ZeroOrOne,
+        };
+        var sessionOption = SessionOption();
+        var window = new Option<long?>("--window") { Description = "Capture this HWND instead of the main window." };
+        var screen = new Option<bool>("--screen") { Description = "Capture the screen after foregrounding the target window." };
+        var output = new Option<string?>("--out") { Description = "Explicit output PNG path." };
+        command.Arguments.Add(elementRef);
+        command.Options.Add(sessionOption);
+        command.Options.Add(window);
+        command.Options.Add(screen);
+        command.Options.Add(output);
+        command.SetAction(async (parseResult, cancellationToken) => await ExecuteShotAsync(
+            runtime,
+            parseResult.GetValue(sessionOption),
+            new ShotRequest(
+                parseResult.GetValue(elementRef),
+                parseResult.GetValue(window),
+                parseResult.GetValue(screen),
+                parseResult.GetValue(output)),
+            cancellationToken).ConfigureAwait(false));
+        return command;
+    }
+
+    private static Option<string?> SessionOption() => new("--session", "-s")
+    {
+        Description = "Session ID; defaults to WINAPP_LLM_SESSION.",
+    };
+
+    private static async Task<SessionDocument> LoadSessionAsync(
+        SessionStore store,
+        string? optionValue,
+        CancellationToken cancellationToken)
+    {
+        var id = optionValue ?? Environment.GetEnvironmentVariable("WINAPP_LLM_SESSION");
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            throw new WinAppLlmException(
+                "session_required",
+                "Pass --session <id> or set WINAPP_LLM_SESSION.",
+                "Run winapp-llm session open --pid <pid>.",
+                2);
+        }
+
+        return await store.LoadAsync(id, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static Dictionary<string, object?> SessionFields(SessionDocument session) => new()
+    {
+        ["session"] = session.Id,
+        ["pid"] = session.ProcessId,
+        ["hwnd"] = session.MainHwnd,
+        ["process"] = session.ProcessName,
+        ["title"] = session.InitialWindowTitle,
+        ["store"] = session.Directory,
+    };
+
+    private static async Task<int> ExecuteAsync(
+        SessionStore store,
+        string command,
+        Func<Task<IReadOnlyDictionary<string, object?>>> operation)
+    {
+        try
+        {
+            var fields = await operation().ConfigureAwait(false);
+            await TryAppendLogAsync(store, command, fields).ConfigureAwait(false);
+            CliJson.WriteSuccess(command, fields);
+            return 0;
+        }
+        catch (WinAppLlmException exception)
+        {
+            return CliJson.WriteError(command, exception);
+        }
+        catch (OperationCanceledException)
+        {
+            return CliJson.WriteError(command, new WinAppLlmException("cancelled", "The command was cancelled.", null, 1));
+        }
+        catch (Exception exception)
+        {
+            return CliJson.WriteError(
+                command,
+                new WinAppLlmException("internal_error", exception.Message, "Retry with a fresh session.", 1, exception));
+        }
+    }
+
+    private static async Task<int> ExecuteDoAsync(
+        Runtime runtime,
+        string? sessionId,
+        DoRequest request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var session = await LoadSessionAsync(runtime.Store, sessionId, cancellationToken).ConfigureAwait(false);
+            var result = await runtime.Do.RunAsync(session, request, cancellationToken).ConfigureAwait(false);
+            CliJson.WriteResult("do", result.ExitCode == 0, new Dictionary<string, object?>
+            {
+                ["session"] = session.Id,
+                ["action"] = result.Action,
+                ["tier"] = result.Tier,
+                ["target"] = result.Target,
+                ["before"] = result.Before,
+                ["delivered"] = result.Delivered,
+                ["after"] = result.After,
+                ["diff"] = result.Diff,
+                ["expect"] = result.Expect,
+                ["settle"] = result.Settle,
+                ["paused"] = result.Paused,
+                ["evidence"] = result.Evidence,
+                ["warnings"] = result.Warnings,
+            });
+            return result.ExitCode;
+        }
+        catch (WinAppLlmException exception)
+        {
+            return CliJson.WriteError("do", exception);
+        }
+        catch (OperationCanceledException)
+        {
+            return CliJson.WriteError("do", new WinAppLlmException("cancelled", "The command was cancelled.", null, 1));
+        }
+        catch (Exception exception)
+        {
+            return CliJson.WriteError(
+                "do",
+                new WinAppLlmException("internal_error", exception.Message, "Retry with a fresh session.", 1, exception));
+        }
+    }
+
+    private static async Task<int> ExecuteShotAsync(
+        Runtime runtime,
+        string? sessionId,
+        ShotRequest request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var session = await LoadSessionAsync(runtime.Store, sessionId, cancellationToken).ConfigureAwait(false);
+            var result = await runtime.Shots.CaptureAsync(session, request, cancellationToken).ConfigureAwait(false);
+            CliJson.WriteSuccess("shot", new Dictionary<string, object?>
+            {
+                ["session"] = session.Id,
+                ["path"] = result.Path,
+                ["width"] = result.Width,
+                ["height"] = result.Height,
+                ["hwnd"] = result.Hwnd,
+                ["ref"] = result.Ref,
+                ["windowTitle"] = result.WindowTitle,
+                ["foregroundChanged"] = result.ForegroundChanged,
+            });
+            return 0;
+        }
+        catch (WinAppLlmException exception)
+        {
+            return CliJson.WriteError("shot", exception);
+        }
+        catch (OperationCanceledException)
+        {
+            return CliJson.WriteError("shot", new WinAppLlmException("cancelled", "The command was cancelled.", null, 1));
+        }
+        catch (Exception exception)
+        {
+            return CliJson.WriteError(
+                "shot",
+                new WinAppLlmException("internal_error", exception.Message, "Retry with a fresh session.", 1, exception));
+        }
+    }
+
+    private static async Task TryAppendLogAsync(
+        SessionStore store,
+        string command,
+        IReadOnlyDictionary<string, object?> fields)
+    {
+        if (!fields.TryGetValue("session", out var sessionValue) || sessionValue is not string sessionId)
+        {
+            return;
+        }
+
+        try
+        {
+            var session = await store.LoadAsync(sessionId, CancellationToken.None).ConfigureAwait(false);
+            await store.AppendLogAsync(session, new
+            {
+                at = DateTimeOffset.UtcNow,
+                command,
+                ok = true,
+                result = fields,
+            }, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or WinAppLlmException)
+        {
+            Console.Error.WriteLine($"winapp-llm warning: session log was not updated: {exception.Message}");
+        }
+    }
+
+    private sealed class Runtime
+    {
+        public Runtime()
+        {
+            Client = new WinAppClient();
+            Store = new SessionStore();
+            Targets = new TargetValidator(Client);
+            Sessions = new SessionManager(Client, Store);
+            Snapshots = new SnapshotService(Client, Store, Targets);
+            Doctor = new DoctorService(Client);
+            Find = new FindService(Client, Store, Snapshots);
+            Read = new ReadService(Client, Targets);
+            Shots = new ShotService(Client, Store);
+            Do = new DoService(Client, Store, Snapshots, Shots);
+        }
+
+        public IWinAppClient Client { get; }
+        public SessionStore Store { get; }
+        public TargetValidator Targets { get; }
+        public SessionManager Sessions { get; }
+        public SnapshotService Snapshots { get; }
+        public DoctorService Doctor { get; }
+        public FindService Find { get; }
+        public ReadService Read { get; }
+        public ShotService Shots { get; }
+        public DoService Do { get; }
+    }
+}

@@ -1,0 +1,163 @@
+# winapp-llm
+
+`winapp-llm` is a stateful, context-bounded CLI for investigating live Windows
+desktop applications with coding agents such as Codex and Claude.
+
+It runs on top of Microsoft's [`winapp`](https://github.com/microsoft/winappCli)
+CLI. `winapp` supplies UI Automation, screenshots, targeting, and safe input
+delivery. `winapp-llm` adds the workflow an LLM needs during development:
+
+- a session pinned to one PID and main HWND;
+- full UI snapshots kept on disk instead of copied into model context;
+- small `find` and `read` results;
+- selector-first, field-level UI diffs;
+- one atomic `do` transaction: snapshot, action, wait, snapshot, diff;
+- explicit safety gates for real mouse and keyboard input;
+- an NDJSON evidence trail that can be attached to an issue.
+
+This is for live issue reproduction and verification before a permanent UI test
+is justified. It does not replace FlaUI, WinAppDriver, or another repeatable test
+framework when a regression belongs in the suite.
+
+## Why it exists
+
+On a large real-world desktop window, raw `winapp ui inspect --depth 25 --json`
+returned 983 elements and about 875 KB of JSON—roughly 250,000 tokens. The same state through
+`winapp-llm snap` returns a digest of about 190 tokens and stores the complete
+tree in the session directory.
+
+The primary value is not formatting. `do` keeps the critical sequence inside
+one process:
+
+```text
+before snapshot -> action -> expectation/settle -> after snapshot -> diff
+```
+
+The model receives the verified change, while transient menus and dialogs are
+captured before another reasoning round can dismiss them.
+
+## Prerequisites
+
+- Windows 10 19041 or newer.
+- .NET 10 SDK to build from source.
+- Microsoft `winapp` 0.6.1 or newer:
+
+```powershell
+winget install --id Microsoft.WinAppCli --exact
+winapp-llm doctor
+```
+
+## Install winapp-llm
+
+Download `winapp-llm-v0.1.0-win-x64.zip` from the
+[latest GitHub release](https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/latest),
+extract it, and place the directory on `PATH`. The release is self-contained;
+developers do not need the .NET SDK to run it.
+
+To build from source instead:
+
+```powershell
+git clone https://github.com/Alpine-Land-Information-Services/winapp-llm.git
+Set-Location .\winapp-llm
+dotnet build .\winapp-llm.slnx -c Debug
+```
+
+## Build
+
+```powershell
+dotnet build .\winapp-llm.slnx -c Debug
+dotnet test .\winapp-llm.slnx -c Debug
+```
+
+Run from the build output:
+
+```powershell
+$cli = '.\src\WinApp.Llm\bin\Debug\net10.0-windows10.0.19041.0\winapp-llm.exe'
+& $cli doctor
+```
+
+Publish a self-contained executable:
+
+```powershell
+dotnet publish .\src\WinApp.Llm\WinApp.Llm.csproj `
+    -c Release -r win-x64 --self-contained true `
+    -p:PublishSingleFile=true -o .\artifacts\publish
+```
+
+## Quick start
+
+Open the target application, find its PID, and create a pinned session:
+
+```powershell
+$opened = winapp-llm session open --pid 57644 | ConvertFrom-Json
+$session = $opened.session
+```
+
+Read-only discovery stays small:
+
+```powershell
+winapp-llm snap -s $session
+winapp-llm find File -s $session --type MenuItem --exact --max 5
+winapp-llm read x85DC5159F260AF0CEEFAF2D98EB7151A `
+    -s $session --props ExpandCollapseState,IsEnabled
+```
+
+Perform an action with a verifiable outcome:
+
+```powershell
+winapp-llm do set-value <selector> 'Draft' -s $session `
+    --expect 'value:<selector>=Draft'
+winapp-llm do invoke <button-selector> -s $session --expect 'appears:Saved'
+```
+
+Prefer `--expect` whenever the intended result is known. Without it, `do` must
+take at least two additional scoped snapshots to detect a stable UI state.
+
+Compare stored snapshots or locate the evidence log:
+
+```powershell
+winapp-llm diff -s $session --from 1 --to 2 --max 20
+winapp-llm session log -s $session
+```
+
+Every successful command writes one compact JSON value to stdout. Operational
+errors also use JSON and stable error codes. Full snapshot and image artifacts
+remain under `%LOCALAPPDATA%\winapp-llm\sessions\<session-id>\`.
+
+## Safety
+
+Read-only operations do not synthesize input. UIA state changes are logged.
+Real mouse input and `SendInput` are refused unless `--allow-input` is present.
+The calling agent must obtain explicit user confirmation before adding that
+flag. The upstream foreground and interactive-desktop guards still apply.
+`shot --screen` also foregrounds the target window and reports that fact as
+`foregroundChanged: true`; ordinary window and element shots do not.
+
+`winapp-llm` never automatically answers a newly opened destructive confirmation
+dialog. Snapshot artifacts may contain visible UI names and values; they remain
+local unless a developer deliberately shares them.
+
+## Agent skill
+
+The portable companion skill is in [`skills/winapp-llm/SKILL.md`](skills/winapp-llm/SKILL.md).
+It teaches Codex or Claude to prefer `find`, `read`, `do`, and `shot`, keep trees
+out of context, distinguish delivery from verification, and respect input
+confirmation boundaries.
+
+## Evaluation guidance
+
+Automated tests use synthetic, application-neutral UIA responses. For manual
+evaluation, choose any disposable desktop application and exercise a varied set
+of observable scenarios: a transient popup, a toggled state, a modal dialog, a
+visual repaint, and a repeated window transition.
+
+Record UI-tool output tokens, tool calls, wall time, whether a
+before/action/after record was produced, and any claim about UI state that was
+not actually observed. The initial acceptance target is under 15,000 UI-tool
+tokens per confirmed reproduction with zero full-tree dumps.
+
+## Design contract
+
+Command semantics, JSON envelopes, identity rules, safety tiers, and shared core
+entry points are defined in [`docs/contract.md`](docs/contract.md). Update that
+contract before changing a public shape.

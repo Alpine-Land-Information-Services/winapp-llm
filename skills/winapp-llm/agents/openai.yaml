@@ -1,0 +1,4 @@
+interface:
+  display_name: "winapp-llm"
+  short_description: "Investigate live Windows desktop UI with bounded context"
+  default_prompt: "Use winapp-llm to investigate the running Windows application and return verified before/action/after evidence."

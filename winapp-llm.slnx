@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/WinApp.Llm/WinApp.Llm.csproj" />
+  <Project Path="tests/WinApp.Llm.Tests/WinApp.Llm.Tests.csproj" />
+</Solution>

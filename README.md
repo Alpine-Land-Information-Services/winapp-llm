@@ -15,6 +15,10 @@ delivery. `winapp-llm` adds the workflow an LLM needs during development:
 - explicit safety gates for real mouse and keyboard input;
 - an NDJSON evidence trail that can be attached to an issue.
 
+For agent-driven investigation, `winapp` is an implementation dependency, not
+a fallback interface. If `winapp-llm` lacks an operation, report or add that
+capability rather than bypassing the session, evidence, and safety contract.
+
 This is for live issue reproduction and verification before a permanent UI test
 is justified. It does not replace FlaUI, WinAppDriver, or another repeatable test
 framework when a regression belongs in the suite.

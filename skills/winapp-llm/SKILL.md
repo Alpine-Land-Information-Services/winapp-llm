@@ -5,8 +5,11 @@ description: Investigate and verify a running Windows desktop application's UI (
 
 # Investigate Windows UI with winapp-llm
 
-Use `winapp-llm` instead of raw `winapp` for normal investigation. It keeps full
-UIA trees and screenshots on disk and returns bounded JSON digests to the model.
+Use only `winapp-llm` for agent-driven investigation. Do not call raw `winapp`
+as a fallback: it bypasses the pinned session, bounded output, evidence trail,
+and input-safety contract. If the wrapper lacks an operation, report that
+limitation so the wrapper can be improved. It keeps full UIA trees and
+screenshots on disk and returns bounded JSON digests to the model.
 
 ## Start
 

@@ -36,25 +36,32 @@ before snapshot -> action -> expectation/settle -> after snapshot -> diff
 The model receives the verified change, while transient menus and dialogs are
 captured before another reasoning round can dismiss them.
 
-## Prerequisites
+## Install winapp-llm
 
-- Windows 10 19041 or newer.
-- .NET 10 SDK to build from source.
-- Microsoft `winapp` 0.6.1 or newer:
+On Windows 10 19041 or newer, install the pinned v0.1.1 release from PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Alpine-Land-Information-Services/winapp-llm/v0.1.1/install.ps1 | iex
+```
+
+The installer downloads and verifies the self-contained `win-x64` release,
+installs `winapp-llm.exe` and its license under
+`%LOCALAPPDATA%\Programs\winapp-llm`, adds that directory to the user and
+current-process `PATH`, and runs `winapp-llm doctor`. If Microsoft `winapp` is
+not already available, the installer obtains it through WinGet. It does not
+require administrator access, npm, or a .NET installation.
+
+For a manual installation, download `winapp-llm-v0.1.1-win-x64.zip` from the
+[latest GitHub release](https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/latest),
+extract it, put the directory on `PATH`, and install Microsoft `winapp` 0.6.1
+or newer if needed:
 
 ```powershell
 winget install --id Microsoft.WinAppCli --exact
 winapp-llm doctor
 ```
 
-## Install winapp-llm
-
-Download `winapp-llm-v0.1.0-win-x64.zip` from the
-[latest GitHub release](https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/latest),
-extract it, and place the directory on `PATH`. The release is self-contained;
-developers do not need the .NET SDK to run it.
-
-To build from source instead:
+To build from source instead, install the .NET 10 SDK and run:
 
 ```powershell
 git clone https://github.com/Alpine-Land-Information-Services/winapp-llm.git
@@ -143,6 +150,20 @@ The portable companion skill is in [`skills/winapp-llm/SKILL.md`](skills/winapp-
 It teaches Codex or Claude to prefer `find`, `read`, `do`, and `shot`, keep trees
 out of context, distinguish delivery from verification, and respect input
 confirmation boundaries.
+
+For Codex, ask it to install the skill directly:
+
+```text
+Use skill-installer to install the winapp-llm skill from
+https://github.com/Alpine-Land-Information-Services/winapp-llm/tree/main/skills/winapp-llm
+```
+
+For Claude Code, clone or download this repository and copy
+`skills/winapp-llm` to `.claude/skills/winapp-llm` in one project or to
+`~/.claude/skills/winapp-llm` for all projects. Keep the destination folder
+named `winapp-llm`. If the top-level skills directory did not exist when Claude
+started, restart it once; otherwise changes are detected in the current
+session. Verify with `/skills`, then invoke `/winapp-llm`.
 
 ## Evaluation guidance
 

@@ -162,6 +162,10 @@ click, and a window that moved after you read the rectangle shifts where the
 point lands. The result's `point.targetBounds` reports the rectangle the point
 was checked against.
 
+To move the pointer without clicking, use `do hover-point <canvas-selector> 640,480 -s $session --allow-input`. It uses the same target, bounds, foreground, and input-approval checks as `click-point`, and requires upstream `hover --at`. It does not hold a key during pointer movement. Verify the application state after the move.
+
+To hold a letter while moving through multiple points, use `do hover-path <canvas-selector> "100,200 300,200" --hold-key h -s $session --allow-input`. This requires a WinApp build supporting `hover --path` and `--hold-key`. The key is released after the gesture; if release fails, release it manually.
+
 `click-point` requires Microsoft `winapp` 0.8.0 or newer and reports
 `upstream_unsupported` on older versions; upgrade with
 `winget upgrade --id Microsoft.WinAppCli --exact`.

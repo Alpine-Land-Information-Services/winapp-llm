@@ -279,6 +279,8 @@ internal static class CliApplication
         command.Subcommands.Add(BuildDoAction(runtime, "keys", "Send keys to the focused or selected element.", requiresRef: false, valueName: "keys"));
         command.Subcommands.Add(BuildDoAction(runtime, "click", "Click one element with real mouse input.", requiresRef: true, valueName: null));
         command.Subcommands.Add(BuildDoAction(runtime, "click-point", "Click one screen point inside an element with real mouse input, e.g. on a custom-drawn canvas.", requiresRef: true, valueName: "point"));
+        command.Subcommands.Add(BuildDoAction(runtime, "hover-point", "Move the pointer to a screen point inside an element.", requiresRef: true, valueName: "point"));
+        command.Subcommands.Add(BuildDoAction(runtime, "hover-path", "Move across points while holding a key.", requiresRef: true, valueName: "path"));
         return command;
     }
 
@@ -305,13 +307,15 @@ internal static class CliApplication
                 Description = action switch
                 {
                     "keys" => "Keys or text to send.",
-                    "click-point" => "Screen point x,y in physical pixels (as in BoundingRectangle); must lie inside the ref's bounds.",
+                    "click-point" or "hover-point" => "Screen point x,y in physical pixels (as in BoundingRectangle); must lie inside the ref's bounds.",
                     _ => "Value to set.",
                 },
             };
             command.Arguments.Add(value);
         }
 
+        var heldKey = new Option<string?>("--hold-key") { Description = "Letter held while moving across the path." };
+        if (action == "hover-path") command.Options.Add(heldKey);
         var target = new Option<string?>("--target") { Description = "Element ref that receives keys; defaults to the focused element." };
         var sessionOption = SessionOption();
         var expect = new Option<string[]>("--expect")
@@ -331,7 +335,7 @@ internal static class CliApplication
         command.Options.Add(sessionOption);
         command.Options.Add(expect);
         command.Options.Add(timeout);
-        var realInput = action is "click" or "click-point" or "keys";
+        var realInput = action is "click" or "click-point" or "hover-point" or "hover-path" or "keys";
         if (realInput)
         {
             command.Options.Add(allowInput);
@@ -353,7 +357,8 @@ internal static class CliApplication
                     parseResult.GetValue(timeout),
                     realInput && parseResult.GetValue(allowInput),
                     action == "keys" ? parseResult.GetValue(via) ?? "post-message" : "post-message",
-                    parseResult.GetValue(max)),
+                    parseResult.GetValue(max),
+                    action == "hover-path" ? parseResult.GetValue(heldKey) : null),
                 cancellationToken).ConfigureAwait(false);
         });
         return command;

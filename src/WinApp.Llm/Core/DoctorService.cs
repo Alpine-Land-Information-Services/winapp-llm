@@ -32,7 +32,9 @@ internal sealed class DoctorService
     public async Task<DoctorReport> CheckAsync(CancellationToken cancellationToken)
     {
         var versionResult = await _client.RunAsync(["--version"], ownerId: null, cancellationToken).ConfigureAwait(false);
-        if (!versionResult.Succeeded || !Version.TryParse(versionResult.StandardOutput.Trim(), out var version))
+        var versionText = versionResult.StandardOutput.Trim();
+        var versionCore = versionText.Split('+', 2)[0];
+        if (!versionResult.Succeeded || !Version.TryParse(versionCore, out var version))
         {
             throw new WinAppLlmException(
                 "winapp_not_found",

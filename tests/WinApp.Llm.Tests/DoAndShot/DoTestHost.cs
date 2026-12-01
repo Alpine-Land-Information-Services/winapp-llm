@@ -32,7 +32,7 @@ internal sealed class DoTestHost : IDisposable
                 $$"""{"processId":{{pid}},"processName":"test","windowTitle":"Test Window","hwnd":{{MainHwnd}} }"""))
             .On("list-windows", _ => ScriptedWinAppClient.Ok(WindowsJson()))
             .On("--cli-schema", _ => ScriptedWinAppClient.Ok(UpstreamSupportsClickAt
-                ? """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--window":{},"--at":{}}}}}"""
+                ? """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--window":{},"--at":{}}},"hover":{"options":{"--window":{},"--at":{},"--path":{},"--hold-key":{}}}}}"""
                 : """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--window":{}}}}}"""))
             .On("inspect", arguments =>
             {

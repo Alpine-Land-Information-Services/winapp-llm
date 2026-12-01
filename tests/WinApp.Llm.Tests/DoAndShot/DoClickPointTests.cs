@@ -13,6 +13,86 @@ public sealed class DoClickPointTests
     private const string InsidePoint = "110,210";
 
     [Fact]
+    public async Task HoverPath_RequiresApprovalAndValidatesEveryPoint()
+    {
+        using var host = HostWithCanvas();
+        var denied = await RefusedAsync(host, new DoRequest("hover-path", Canvas, "110,210 120,220", [], HeldKey: "h"));
+        Assert.Equal("input_not_allowed", denied.Code);
+        Assert.Empty(host.Client.Calls);
+        var outside = await RefusedAsync(host, new DoRequest("hover-path", Canvas, "110,210 150,220", [], AllowInput: true, HeldKey: "h"));
+        Assert.Equal("point_out_of_bounds", outside.Code);
+        Assert.Empty(host.Client.CallsTo("hover"));
+    }
+
+    [Fact]
+    public async Task HoverPath_SendsOneHeldKeyGesture()
+    {
+        using var host = HostWithCanvas();
+        host.Client.On("hover", _ => ScriptedWinAppClient.Ok("{}"));
+        using var cancellation = new CancellationTokenSource();
+        var result = await host.Do.RunAsync(host.Session,
+            new DoRequest("hover-path", Canvas, "110,210 120,220", [], AllowInput: true, HeldKey: "h"), cancellation.Token);
+        Assert.True(result.Delivered.Ok);
+        Assert.False(Assert.Single(host.Client.Tokens, call => call.Verb == "hover").Token.CanBeCanceled);
+        Assert.Equal(["ui", "hover", "--path", "110,210 120,220", "--hold-key", "h", "-w", DoTestHost.MainHwnd.ToString(), "--json"],
+            Assert.Single(host.Client.CallsTo("hover")));
+    }
+
+    [Fact]
+    public async Task HoverPath_RejectsMissingKeyAndUnsupportedUpstream()
+    {
+        using var host = HostWithCanvas();
+        var invalid = await RefusedAsync(host, new DoRequest("hover-path", Canvas, "110,210", [], AllowInput: true));
+        Assert.Equal("invalid_path", invalid.Code);
+        host.UpstreamSupportsClickAt = false;
+        var unsupported = await RefusedAsync(host, new DoRequest("hover-path", Canvas, "110,210", [], AllowInput: true, HeldKey: "h"));
+        Assert.Equal("upstream_unsupported", unsupported.Code);
+        Assert.Empty(host.Client.CallsTo("hover"));
+    }
+
+    [Fact]
+    public async Task HoverPoint_RequiresApprovalAndUpstreamSupport()
+    {
+        using var host = HostWithCanvas();
+        var denied = await RefusedAsync(host, new DoRequest("hover-point", Canvas, InsidePoint, [], AllowInput: false));
+        Assert.Equal("input_not_allowed", denied.Code);
+        Assert.Empty(host.Client.Calls);
+        host.UpstreamSupportsClickAt = false;
+        var unsupported = await RefusedAsync(host, new DoRequest("hover-point", Canvas, InsidePoint, [], AllowInput: true));
+        Assert.Equal("upstream_unsupported", unsupported.Code);
+        Assert.Empty(host.Client.CallsTo("hover"));
+    }
+
+    [Fact]
+    public async Task HoverPoint_UsesWindowGuardAndDoesNotClick()
+    {
+        using var host = HostWithCanvas();
+        host.Client.On("hover", _ => ScriptedWinAppClient.Ok("{}"));
+        var result = await host.Do.RunAsync(host.Session,
+            new DoRequest("hover-point", Canvas, InsidePoint, [], AllowInput: true), CancellationToken.None);
+        Assert.True(result.Delivered.Ok);
+        Assert.Equal("mouse:hover-point", result.Delivered.Via);
+        Assert.Equal(["ui", "hover", "--at", InsidePoint, "-w", DoTestHost.MainHwnd.ToString(), "--json"],
+            Assert.Single(host.Client.CallsTo("hover")));
+        Assert.Empty(host.Client.CallsTo("click"));
+        Assert.Equal(new double[] { 100, 200, 50, 40 }, result.Point!.TargetBounds);
+    }
+
+    [Fact]
+    public async Task HoverPoint_TargetMovesOrPointOutside_RefusesInput()
+    {
+        using var outside = HostWithCanvas();
+        var error = await RefusedAsync(outside, new DoRequest("hover-point", Canvas, "150,200", [], AllowInput: true));
+        Assert.Equal("point_out_of_bounds", error.Code);
+        using var moved = HostWithCanvas();
+        var inspects = 0;
+        moved.BeforeInspect = () => { if (++inspects == 2) moved.Trees[DoTestHost.MainHwnd] = "[" + CanvasElement(x: 95) + "]"; };
+        error = await RefusedAsync(moved, new DoRequest("hover-point", Canvas, InsidePoint, [], AllowInput: true));
+        Assert.Equal("target_moved", error.Code);
+        Assert.Empty(moved.Client.CallsTo("hover"));
+    }
+
+    [Fact]
     public async Task WithoutAllowInput_IsRefusedBeforeAnyUpstreamCall()
     {
         using var host = HostWithCanvas();
@@ -38,7 +118,7 @@ public sealed class DoClickPointTests
             var exception = await RefusedAsync(host, ClickPoint(InsidePoint));
 
             Assert.Equal("upstream_unsupported", exception.Code);
-            Assert.Contains("0.8.0", exception.Message, StringComparison.Ordinal);
+            Assert.Contains("0.8.0", exception.RecoveryHint, StringComparison.Ordinal);
             Assert.Contains("Upgrade", exception.RecoveryHint, StringComparison.Ordinal);
             Assert.Equal(["ui", "--cli-schema"], Assert.Single(host.Client.Calls));
             Assert.Equal(1, host.Session.NextSnapshotNumber);
@@ -164,12 +244,26 @@ public sealed class DoClickPointTests
         // The stability probe of the target is the last upstream call before real input.
         var calls = host.Client.Calls;
         var click = calls.FindIndex(call => call.Count > 1 && call[1] == "click");
-        Assert.Equal(["ui", "inspect", Canvas, "-w", DoTestHost.MainHwnd.ToString(), "--depth", "0", "--json"], calls[click - 1]);
+        Assert.Equal(["ui", "inspect", "-w", DoTestHost.MainHwnd.ToString(), "--depth", "25", "--json"], calls[click - 1]);
 
         var line = Assert.Single(host.LogLines());
         Assert.Contains("\"action\":\"click-point\"", line, StringComparison.Ordinal);
         Assert.Contains("\"point\":\"120,215\"", line, StringComparison.Ordinal);
         Assert.Contains("\"tier\":\"T2\"", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task NameCollidingWithCanvasRef_UsesUniqueSnapshotSelector()
+    {
+        using var host = HostWithCanvas();
+        var other = DoTestHost.Element("Group", "Map", "group-map-other", x: 5, y: 5);
+        host.Trees[DoTestHost.MainHwnd] = "[" + other + "," + CanvasElement() + "]";
+
+        var result = await host.Do.RunAsync(host.Session, ClickPoint(InsidePoint), CancellationToken.None);
+
+        Assert.True(result.Delivered.Ok);
+        Assert.DoesNotContain(host.Client.CallsTo("inspect"), call => call[2] == Canvas);
+        Assert.Single(host.Client.CallsTo("click"));
     }
 
     [Fact]
@@ -186,7 +280,7 @@ public sealed class DoClickPointTests
         Assert.Equal(
             ["ui", "click", "--at", InsidePoint, "-w", DoTestHost.PopupHwnd.ToString(), "--json"],
             Assert.Single(host.Client.CallsTo("click")));
-        Assert.Contains(host.Client.CallsTo("inspect"), call => call[2] == Canvas && ScriptedWinAppClient.HwndOf(call) == DoTestHost.PopupHwnd);
+        Assert.Contains(host.Client.CallsTo("inspect"), call => call[2] == "-w" && ScriptedWinAppClient.HwndOf(call) == DoTestHost.PopupHwnd);
     }
 
     [Fact]
@@ -231,6 +325,7 @@ public sealed class DoClickPointTests
         // The window moved 5 px: the point is still inside the element, but no longer where the caller aimed.
         { "[" + CanvasElement(x: 95) + "]", "100,200,50,40 -> 95,200,50,40" },
         { "[" + CanvasElement(height: 60) + "]", "moved or resized" },
+        { "[" + DoTestHost.Element("Button", "Map", Canvas, x: 100, y: 200, width: 50, height: 40) + "]", "changed identity" },
         { "[" + CanvasElement(enabled: false) + "]", "became disabled" },
         { "[" + CanvasElement(offscreen: true) + "]", "went offscreen" },
         { "[" + DoTestHost.Element("Button", "Save", "btn-save-bbbb") + "]", "no longer resolves" },

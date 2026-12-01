@@ -4,13 +4,13 @@
 
     $ErrorActionPreference = 'Stop'
 
-    $version = '0.2.1'
-    $releaseUrl = 'https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/download/v0.2.1/winapp-llm-v0.2.1-win-x64.zip'
-    $expectedHash = 'CCDD42178D7337457F5A23304BFB67B4799F1A9A55874080BDC12583E98A7305'
+    $version = '0.3.0'
+    $releaseUrl = 'https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/download/v0.3.0/winapp-llm-v0.3.0-win-x64.zip'
+    $expectedHash = 'A7CE6E30A754B84960AA68034E7DC6FCED9AA998EFCEFF41A6B29DF40CCD6F82'
     $installDirectory = Join-Path $env:LOCALAPPDATA 'Programs\winapp-llm'
     $temporaryDirectory = $null
     $originalSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol
-    $minimumWinAppVersion = [Version]'0.6.1'
+    $minimumWinAppVersion = [Version]'0.8.0'
 
     function Get-WinAppStatus {
         $command = Get-Command 'winapp' -CommandType Application -ErrorAction SilentlyContinue |
@@ -42,7 +42,7 @@
         if (-not $winAppStatus.Compatible) {
             $winget = Get-Command 'winget' -ErrorAction SilentlyContinue
             if (-not $winget) {
-                throw "Microsoft winapp 0.6.1 or newer is required ($($winAppStatus.Detail)), and WinGet is not available to install or upgrade it."
+                throw "Microsoft winapp $minimumWinAppVersion or newer is required ($($winAppStatus.Detail)), and WinGet is not available to install or upgrade it."
             }
 
             $wingetOperation = if ($winAppStatus.Found) { 'upgrade' } else { 'install' }

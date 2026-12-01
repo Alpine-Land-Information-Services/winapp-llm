@@ -141,6 +141,17 @@ effects: UIA ValuePattern may not raise the same KeyDown/TextChanged path as a
 user. For search, filtering, or validation scenarios, also expect the resulting
 UI state and use `keys` when actual text-input events are required.
 
+Use an explicit Windows virtual-key code for application shortcuts that
+listen for key-down or key-up events. A bare letter is parsed as text and may
+be sent as a Unicode character, depending on the keyboard layout. With the
+user's approval for real input, send C with:
+
+```powershell
+winapp-llm do keys 'vk=0x43' --via send-input -s $session --allow-input
+```
+
+Use `vk=0x59` for Y. Verify the shortcut's effect in the application.
+
 Click a chosen point inside a custom-drawn surface, such as a map or drawing
 canvas that UI Automation exposes as a single pane:
 

@@ -58,7 +58,7 @@ require administrator access, npm, or a .NET installation.
 For a manual installation, download `winapp-llm-v0.2.1-win-x64.zip` from the
 [latest GitHub release](https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/latest),
 extract it, put the directory on `PATH`, and install Microsoft `winapp` 0.6.1
-or newer if needed:
+or newer if needed (`do click-point` needs 0.8.0 or newer):
 
 ```powershell
 winget install --id Microsoft.WinAppCli --exact
@@ -139,6 +139,32 @@ take at least two additional scoped snapshots to detect a stable UI state.
 effects: UIA ValuePattern may not raise the same KeyDown/TextChanged path as a
 user. For search, filtering, or validation scenarios, also expect the resulting
 UI state and use `keys` when actual text-input events are required.
+
+Click a chosen point inside a custom-drawn surface, such as a map or drawing
+canvas that UI Automation exposes as a single pane:
+
+```powershell
+winapp-llm read <canvas-selector> -s $session --props BoundingRectangle
+winapp-llm do click-point <canvas-selector> 640,480 -s $session `
+    --allow-input --expect 'appears:1 feature selected'
+```
+
+The point is in physical screen pixels, the same space as `BoundingRectangle`
+(`x,y,width,height`); it is not a map or document coordinate, so derive it from
+the current view. `click-point` sends real mouse input and therefore needs
+`--allow-input`. It refuses, without sending input, when the selector is
+missing or ambiguous, the element is disabled or offscreen, the point lies
+outside the element, or the element moved or changed between the before
+snapshot and delivery. Keep the window and layout stationary, and always verify
+the resulting application state: bounds cannot prove which control received the
+click, and a window that moved after you read the rectangle shifts where the
+point lands. The result's `point.targetBounds` reports the rectangle the point
+was checked against.
+
+`click-point` requires Microsoft `winapp` 0.8.0 or newer and reports
+`upstream_unsupported` on older versions; upgrade with
+`winget upgrade --id Microsoft.WinAppCli --exact`. It is newer than the pinned
+v0.2.1 release, so build from source to use it until the next release.
 
 Compare stored snapshots or locate the evidence log:
 

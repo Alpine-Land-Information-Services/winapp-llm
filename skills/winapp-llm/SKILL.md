@@ -32,6 +32,17 @@ unless targeted commands cannot answer the question.
 - `do <action> <ref> --expect <condition>` is the normal mutation path. It
   captures before and after snapshots, waits or settles, computes a field diff,
   and records evidence as one transaction.
+- `do click-point <ref> <x,y> --allow-input` clicks one screen point inside a
+  custom-drawn element (a map or drawing canvas) that UIA exposes as a single
+  pane. First `read <ref> --props BoundingRectangle` (`x,y,width,height` in
+  physical screen pixels) and derive the point from it; these are not map or
+  document coordinates. Keep the window and layout stationary. It refuses
+  without input when the ref is missing or ambiguous, the point is outside the
+  element, or the element moved (`target_moved`); re-read the rectangle and
+  retry. `upstream_unsupported` means Microsoft `winapp` is older than 0.8.0.
+  A delivered click proves nothing about which control received it: pass
+  `--expect` or verify afterwards, and compare the result's
+  `point.targetBounds` with the rectangle the point was derived from.
 - `shot [<ref>]` captures visual evidence when UIA cannot describe the issue.
 - `diff` compares existing snapshots without recapturing the UI.
 - `session log` returns the NDJSON evidence-trail path.
@@ -65,8 +76,9 @@ real key or text-change events are required.
 
 Read-only commands need no UI-input approval. UIA actions are logged. Commands
 that use real mouse or `SendInput` refuse to start without `--allow-input`;
-only `do click` and `do keys --via send-input` are such commands, and `invoke`,
-`set-value`, and post-message `keys` never need the flag. Before adding it:
+only `do click`, `do click-point`, and `do keys --via send-input` are such
+commands, and `invoke`, `set-value`, and post-message `keys` never need the
+flag. Before adding it:
 
 1. Tell the user the exact interactive scope.
 2. Warn that mouse or keyboard control is temporary.

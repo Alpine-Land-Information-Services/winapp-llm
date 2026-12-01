@@ -8,6 +8,8 @@ public command or JSON shape.
 `winapp-llm` shells out to Microsoft `winapp >= 0.6.1`. It owns sessions,
 disk-resident snapshots, element matching, diffs, bounded output, verification,
 and the real-input gate. It does not implement UI Automation or input injection.
+One action, `do click-point`, needs `winapp >= 0.8.0`; it is detected at run
+time and does not raise the minimum for anything else.
 
 No command prints a UI tree. Output is one compact JSON value on stdout. A
 bounded digest is returned when evidence is larger than the requested `--max`;
@@ -92,8 +94,9 @@ fail as `stale_ref_not_found` or `stale_ref_ambiguous` and are never guessed.
 before snap -> action -> expectation or settle -> after snap -> diff
 ```
 
-Slice 1 actions are `invoke`, `set-value`, `keys`, and `click`. `click` is T2
-and requires `--allow-input`; only `click` and `keys` accept that flag.
+Slice 1 actions are `invoke`, `set-value`, `keys`, `click`, and `click-point`.
+`click` and `click-point` are T2 and require `--allow-input`; only they and
+`keys` accept that flag.
 `--via post-message|send-input` applies only to `keys`. Each `--expect` option
 carries exactly one clause; repeat it for more. Expectations are:
 
@@ -140,6 +143,51 @@ The result contains `before`, `delivered`, `after`, a bounded diff, expectation
 status, and evidence paths. A failed expectation exits nonzero but still returns
 the after snapshot and diff.
 
+#### click-point
+
+`do click-point <ref> <x,y>` clicks one point given in physical screen pixels,
+the coordinate space of `BoundingRectangle` and of upstream `ui inspect`. It
+exists for custom-drawn surfaces that UI Automation exposes as one element,
+where `click <ref>` cannot choose a position inside it. It is T2 and requires
+`--allow-input`.
+
+The point is passed to upstream `ui click --at x,y -w <hwnd>`, where `<hwnd>`
+is the window that contains the ref. Upstream rejects a selector combined with
+`--at`, and it clicks a point outside the target window with only a warning, so
+the ref serves solely as `winapp-llm`'s own guard. Before any input is sent, in
+this order:
+
+1. The point must be two integers, else `invalid_point`.
+2. Without `--allow-input` the action fails as `input_not_allowed` before any
+   upstream call.
+3. `ui --cli-schema` must list `--at` under `click`, else
+   `upstream_unsupported` before the first snapshot.
+4. In the before snapshot the ref must identify exactly one element
+   (`element_not_found`, `ref_ambiguous`) that is enabled, onscreen, and has a
+   bounding rectangle (`target_not_clickable`) containing the point
+   (`point_out_of_bounds`). The left and top edges are inside; the right and
+   bottom edges are outside.
+5. Immediately before delivery the pinned target is revalidated and the element
+   alone is re-read. If it no longer resolves to one element, became disabled
+   or offscreen, or its bounding rectangle differs in any way from the before
+   snapshot, the action fails as `target_moved`.
+
+Every refusal exits `2` and states that no input was sent. Refusals from step 4
+onward leave the before snapshot in the session.
+
+The result adds `point: {x, y, targetBounds}`, where `targetBounds` is the
+`[x, y, width, height]` the point was validated against. The session log event
+records `point` as `"x,y"`.
+
+These checks bound the risk; they do not remove it. The caller derives the
+point from an earlier view, so a window that moved before the before snapshot
+can leave the point inside the element but at a different place within it;
+compare `targetBounds` with the rectangle the point was derived from. Step 5
+narrows the movement race to the upstream call and cannot close it. Bounds do
+not prove which element received the click: an overlapping popup or child may
+take it. Callers must keep the window and layout stationary and verify the
+resulting application state with `--expect` or follow-up evidence.
+
 ### shot
 
 Captures a window or element to the session evidence directory and returns its
@@ -170,7 +218,8 @@ Exit codes are reserved as follows:
 - `0`: action and all expectations succeeded.
 - `1`: delivery failed or at least one expectation was unmet; evidence and the
   after diff are still returned whenever delivery began.
-- `2`: safety gate refusal or target identity changed; no action is delivered.
+- `2`: safety gate refusal, target identity changed, or a refused `click-point`
+  target; no action is delivered.
 
 ## Shared implementation seams
 

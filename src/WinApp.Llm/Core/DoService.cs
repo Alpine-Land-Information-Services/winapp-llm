@@ -24,6 +24,8 @@ internal sealed class DoResult
 
     public required DoTarget Target { get; init; }
 
+    public DoPoint? Point { get; init; }
+
     public required DoSnapshotRef Before { get; init; }
 
     public required DoDelivery Delivered { get; init; }
@@ -47,6 +49,33 @@ internal sealed class DoResult
 }
 
 internal sealed record DoTarget(string Ref, string? Type, string? Name, long Hwnd);
+
+/// <summary>A delivered <c>click-point</c>: the screen point and the target bounds it was validated against.</summary>
+internal sealed record DoPoint(int X, int Y, IReadOnlyList<double> TargetBounds);
+
+/// <summary>A point in physical screen pixels, written <c>x,y</c> as upstream <c>ui click --at</c> expects.</summary>
+internal readonly record struct ScreenPoint(int X, int Y)
+{
+    public static bool TryParse(string? text, out ScreenPoint point)
+    {
+        point = default;
+        var parts = text?.Split(',');
+        if (parts is not { Length: 2 }
+            || !int.TryParse(parts[0].Trim(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var x)
+            || !int.TryParse(parts[1].Trim(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var y))
+        {
+            return false;
+        }
+
+        point = new ScreenPoint(x, y);
+        return true;
+    }
+
+    public bool IsInside(IReadOnlyList<double> bounds) =>
+        X >= bounds[0] && X < bounds[0] + bounds[2] && Y >= bounds[1] && Y < bounds[1] + bounds[3];
+
+    public override string ToString() => string.Create(CultureInfo.InvariantCulture, $"{X},{Y}");
+}
 
 internal sealed record DoSnapshotRef(int Snap, int Elements, int Windows);
 
@@ -103,7 +132,7 @@ internal sealed partial class DoService
 
     private const int ProbeTimeoutMs = 200;
     private const int MaxSettleMs = 1500;
-    private static readonly string[] SupportedActions = ["invoke", "set-value", "keys", "click"];
+    private static readonly string[] SupportedActions = ["invoke", "set-value", "keys", "click", "click-point"];
 
     private readonly IWinAppClient _client;
     private readonly SessionStore _store;
@@ -129,15 +158,28 @@ internal sealed partial class DoService
         {
             throw new WinAppLlmException(
                 "input_not_allowed",
-                $"Action '{plan.Action}' synthesizes real {(plan.Action == "click" ? "mouse" : "keyboard")} input and was refused.",
+                $"Action '{plan.Action}' synthesizes real {(plan.Action == "keys" ? "keyboard" : "mouse")} input and was refused.",
                 "Obtain the user's approval, then rerun with --allow-input.",
                 2);
         }
 
+        if (plan.Point is not null)
+        {
+            await EnsureClickAtSupportedAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         var warnings = new List<string>();
         var before = await _snapshots.TakeAsync(session, scope: null, persist: true, cancellationToken).ConfigureAwait(false);
-        var target = ResolveTarget(session, before, plan);
+        var pointTarget = plan.Point is { } point ? ResolvePointTarget(before, plan.Ref!, point) : null;
+        var target = pointTarget is null
+            ? ResolveTarget(session, before, plan)
+            : new DoTarget(pointTarget.Ref, pointTarget.Type, pointTarget.Name, pointTarget.Hwnd);
         var beforeShot = await CaptureEvidenceAsync(session, before.Number, warnings, cancellationToken).ConfigureAwait(false);
+        if (pointTarget is not null)
+        {
+            // Last step before real input: the snapshot and screenshot above take time, and the point is absolute.
+            await EnsurePointTargetUnchangedAsync(session, pointTarget, cancellationToken).ConfigureAwait(false);
+        }
 
         var delivered = await DeliverAsync(session, plan, target.Hwnd, cancellationToken).ConfigureAwait(false);
 
@@ -165,6 +207,9 @@ internal sealed partial class DoService
             Action = plan.Action,
             Tier = $"T{plan.Tier}",
             Target = target,
+            Point = plan.Point is { } delivery && pointTarget is not null
+                ? new DoPoint(delivery.X, delivery.Y, pointTarget.Bounds!)
+                : null,
             Before = Describe(before),
             Delivered = delivered,
             After = Describe(after),
@@ -186,6 +231,7 @@ internal sealed partial class DoService
                 action = plan.Action,
                 tier = result.Tier,
                 @ref = target.Ref,
+                point = plan.Point?.ToString(),
                 before = before.Number,
                 after = after.Number,
                 deliveredOk = delivered.Ok,
@@ -222,6 +268,192 @@ internal sealed partial class DoService
             ? new DoTarget("window", "Window", before.Target.WindowTitle, session.MainHwnd)
             : new DoTarget(focused.Ref, focused.Type, focused.Name, focused.Hwnd);
     }
+
+    /// <summary>Point clicks need upstream <c>ui click --at</c>; older winapp builds are refused before any snapshot.</summary>
+    private async Task EnsureClickAtSupportedAsync(CancellationToken cancellationToken)
+    {
+        var result = await _client.RunAsync(["ui", "--cli-schema"], ownerId: null, cancellationToken).ConfigureAwait(false);
+        if (result.Succeeded && TryParse(result.StandardOutput, out var document))
+        {
+            using (document)
+            {
+                if (document.RootElement.ValueKind == JsonValueKind.Object
+                    && document.RootElement.TryGetProperty("subcommands", out var subcommands)
+                    && subcommands.ValueKind == JsonValueKind.Object
+                    && subcommands.TryGetProperty("click", out var click)
+                    && click.ValueKind == JsonValueKind.Object
+                    && click.TryGetProperty("options", out var options)
+                    && options.ValueKind == JsonValueKind.Object
+                    && options.TryGetProperty("--at", out _))
+                {
+                    return;
+                }
+            }
+        }
+
+        throw new WinAppLlmException(
+            "upstream_unsupported",
+            "The installed winapp has no 'ui click --at' option, which click-point requires (added in winapp 0.8.0). No input was sent.",
+            "Upgrade Microsoft.WinAppCli to 0.8.0 or newer, then run winapp-llm doctor.",
+            2);
+    }
+
+    /// <summary>
+    /// A point click bypasses upstream element targeting, so the ref must identify exactly one visible, enabled
+    /// element of the before snapshot whose screen bounds contain the point. Anything else is refused, never guessed.
+    /// </summary>
+    private static ElementSnapshot ResolvePointTarget(SnapshotDocument before, string elementRef, ScreenPoint point)
+    {
+        var matches = before.Elements
+            .Where(element => string.Equals(element.Ref, elementRef, StringComparison.OrdinalIgnoreCase))
+            .Take(2)
+            .ToList();
+        if (matches.Count == 0)
+        {
+            throw new WinAppLlmException(
+                "element_not_found",
+                $"Element '{elementRef}' is absent from snapshot {before.Number}. No input was sent.",
+                "Run find for a current ref, then retry.",
+                2);
+        }
+
+        if (matches.Count > 1)
+        {
+            throw new WinAppLlmException(
+                "ref_ambiguous",
+                $"Ref '{elementRef}' identifies more than one element in snapshot {before.Number}. No input was sent.",
+                "Run a narrower find and use a ref that identifies one element.",
+                2);
+        }
+
+        var element = matches[0];
+        var obstacle = !element.Enabled ? "disabled"
+            : element.Offscreen ? "offscreen"
+            : element.Bounds is not { Length: 4 } ? "without a visible bounding rectangle"
+            : null;
+        if (obstacle is not null)
+        {
+            throw new WinAppLlmException(
+                "target_not_clickable",
+                $"Element '{elementRef}' is {obstacle} in snapshot {before.Number}. No input was sent.",
+                "Make the element visible and enabled, then retry.",
+                2);
+        }
+
+        if (!point.IsInside(element.Bounds!))
+        {
+            throw new WinAppLlmException(
+                "point_out_of_bounds",
+                $"Point {point} is outside element '{elementRef}', whose BoundingRectangle is {DescribeBounds(element.Bounds!)}. No input was sent.",
+                "Read BoundingRectangle for the ref and choose a point inside it.",
+                2);
+        }
+
+        return element;
+    }
+
+    /// <summary>
+    /// Re-reads only the target element immediately before delivery. A screen point is meaningless once the window
+    /// or layout has shifted, so any change of identity, geometry, or availability since the before snapshot is refused.
+    /// This narrows the movement race to the upstream call itself; it cannot remove it.
+    /// </summary>
+    private async Task EnsurePointTargetUnchangedAsync(
+        SessionDocument session,
+        ElementSnapshot expected,
+        CancellationToken cancellationToken)
+    {
+        await _snapshots.RevalidateAsync(session, cancellationToken).ConfigureAwait(false);
+        var result = await _client.RunAsync(
+            ["ui", "inspect", expected.Ref, "-w", expected.Hwnd.ToString(CultureInfo.InvariantCulture), "--depth", "0", "--json"],
+            session.OwnerId,
+            cancellationToken).ConfigureAwait(false);
+
+        var change = result.Succeeded
+            ? DescribePointTargetChange(result.StandardOutput, expected)
+            : $"no longer resolves ({ReadError(result).Message})";
+        if (change is null)
+        {
+            return;
+        }
+
+        throw new WinAppLlmException(
+            "target_moved",
+            $"Element '{expected.Ref}' {change} after the before snapshot. No input was sent.",
+            "Keep the window and layout stationary, read BoundingRectangle again, derive the point again, and retry.",
+            2);
+    }
+
+    /// <summary>Returns what changed about the point target since the before snapshot, or null when nothing did.</summary>
+    private static string? DescribePointTargetChange(string inspectJson, ElementSnapshot expected)
+    {
+        if (!TryParse(inspectJson, out var document))
+        {
+            return "could not be re-read";
+        }
+
+        using (document)
+        {
+            var current = new List<JsonElement>();
+            if (document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("windows", out var windows)
+                && windows.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var window in windows.EnumerateArray())
+                {
+                    if (window.TryGetProperty("elements", out var roots) && roots.ValueKind == JsonValueKind.Array)
+                    {
+                        CollectBySelector(roots, expected.Ref, current);
+                    }
+                }
+            }
+
+            if (current.Count != 1)
+            {
+                return current.Count == 0 ? "no longer resolves" : "now identifies more than one element";
+            }
+
+            var element = current[0];
+            if (!WinAppJson.GetBoolean(element, "isEnabled"))
+            {
+                return "became disabled";
+            }
+
+            if (WinAppJson.GetBoolean(element, "isOffscreen"))
+            {
+                return "went offscreen";
+            }
+
+            double[] bounds =
+            [
+                WinAppJson.GetDouble(element, "x"),
+                WinAppJson.GetDouble(element, "y"),
+                WinAppJson.GetDouble(element, "width"),
+                WinAppJson.GetDouble(element, "height"),
+            ];
+            return bounds.SequenceEqual(expected.Bounds!)
+                ? null
+                : $"moved or resized (BoundingRectangle {DescribeBounds(expected.Bounds!)} -> {DescribeBounds(bounds)})";
+        }
+    }
+
+    private static void CollectBySelector(JsonElement elements, string selector, ICollection<JsonElement> matches)
+    {
+        foreach (var element in elements.EnumerateArray())
+        {
+            if (string.Equals(WinAppJson.GetString(element, "selector"), selector, StringComparison.OrdinalIgnoreCase))
+            {
+                matches.Add(element);
+            }
+
+            if (element.TryGetProperty("children", out var children) && children.ValueKind == JsonValueKind.Array)
+            {
+                CollectBySelector(children, selector, matches);
+            }
+        }
+    }
+
+    private static string DescribeBounds(IReadOnlyList<double> bounds) =>
+        string.Join(',', bounds.Select(value => value.ToString("R", CultureInfo.InvariantCulture)));
 
     private async Task<DoDelivery> DeliverAsync(
         SessionDocument session,
@@ -535,7 +767,7 @@ internal sealed partial class DoService
     private static partial Regex DestructiveLanguage();
 
     /// <summary>Validated action, its safety tier, and the upstream argument shape.</summary>
-    private sealed record ActionPlan(string Action, string? Ref, string? Value, string Via, int Tier)
+    private sealed record ActionPlan(string Action, string? Ref, string? Value, string Via, int Tier, ScreenPoint? Point)
     {
         public static ActionPlan Create(DoRequest request)
         {
@@ -545,18 +777,38 @@ internal sealed partial class DoService
                 throw new WinAppLlmException(
                     "invalid_action",
                     $"Action '{request.Action}' is not supported.",
-                    "Use invoke, set-value, keys, or click.",
+                    "Use invoke, set-value, keys, click, or click-point.",
                     2);
             }
 
-            if (action is "invoke" or "set-value" or "click" && string.IsNullOrWhiteSpace(request.Ref))
+            if (action is "invoke" or "set-value" or "click" or "click-point" && string.IsNullOrWhiteSpace(request.Ref))
             {
                 throw Missing(action, "a target ref");
             }
 
-            if (action is "set-value" or "keys" && request.Value is null)
+            if (action is "set-value" or "keys" or "click-point" && request.Value is null)
             {
-                throw Missing(action, action == "keys" ? "the keys to send" : "a value");
+                throw Missing(action, action switch
+                {
+                    "keys" => "the keys to send",
+                    "click-point" => "a screen point",
+                    _ => "a value",
+                });
+            }
+
+            ScreenPoint? point = null;
+            if (action == "click-point")
+            {
+                if (!ScreenPoint.TryParse(request.Value, out var parsed))
+                {
+                    throw new WinAppLlmException(
+                        "invalid_point",
+                        $"Point '{request.Value}' is not a pair of integer screen pixels.",
+                        "Pass x,y in physical screen pixels, for example 640,480.",
+                        2);
+                }
+
+                point = parsed;
             }
 
             if (request.TimeoutMs <= 0)
@@ -570,8 +822,8 @@ internal sealed partial class DoService
                 throw new WinAppLlmException("invalid_via", $"Transport '{request.Via}' is not supported.", "Use post-message or send-input.", 2);
             }
 
-            var tier = action == "click" || (action == "keys" && via == "send-input") ? 2 : 1;
-            return new ActionPlan(action, string.IsNullOrWhiteSpace(request.Ref) ? null : request.Ref.Trim(), request.Value, via, tier);
+            var tier = action is "click" or "click-point" || (action == "keys" && via == "send-input") ? 2 : 1;
+            return new ActionPlan(action, string.IsNullOrWhiteSpace(request.Ref) ? null : request.Ref.Trim(), request.Value, via, tier, point);
         }
 
         public IReadOnlyList<string> BuildArguments(long hwnd)
@@ -585,6 +837,9 @@ internal sealed partial class DoService
                     return ["ui", "set-value", Ref!, Value!, "-w", window, "--json"];
                 case "click":
                     return ["ui", "click", Ref!, "-w", window, "--json"];
+                case "click-point":
+                    // Upstream rejects a selector together with --at; the ref only scoped the checks above.
+                    return ["ui", "click", "--at", Point!.Value.ToString(), "-w", window, "--json"];
                 default:
                     var arguments = new List<string> { "ui", "send-keys", Value!, "-w", window };
                     if (Ref is not null)
@@ -607,6 +862,7 @@ internal sealed partial class DoService
             "invoke" => $"uia:{pattern ?? "invoke"}",
             "set-value" => "uia:set-value",
             "click" => "mouse:click",
+            "click-point" => "mouse:click-point",
             _ => $"keys:{Via}",
         };
 

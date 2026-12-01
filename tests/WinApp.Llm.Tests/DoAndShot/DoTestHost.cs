@@ -31,10 +31,13 @@ internal sealed class DoTestHost : IDisposable
             .On("status", _ => ScriptedWinAppClient.Ok(
                 $$"""{"processId":{{pid}},"processName":"test","windowTitle":"Test Window","hwnd":{{MainHwnd}} }"""))
             .On("list-windows", _ => ScriptedWinAppClient.Ok(WindowsJson()))
+            .On("--cli-schema", _ => ScriptedWinAppClient.Ok(UpstreamSupportsClickAt
+                ? """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--window":{},"--at":{}}}}}"""
+                : """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--window":{}}}}}"""))
             .On("inspect", arguments =>
             {
                 BeforeInspect?.Invoke();
-                return ScriptedWinAppClient.Ok(InspectJson(ScriptedWinAppClient.HwndOf(arguments)));
+                return Inspect(arguments);
             })
             .On("get-focused", _ => ScriptedWinAppClient.Ok("""{"hasFocus":false}"""))
             .On("screenshot", arguments => ScriptedWinAppClient.Ok(
@@ -68,6 +71,9 @@ internal sealed class DoTestHost : IDisposable
     /// <summary>JSON arrays of upstream element objects, keyed by window handle.</summary>
     public Dictionary<long, string> Trees { get; } = [];
 
+    /// <summary>Whether the scripted <c>ui --cli-schema</c> advertises <c>click --at</c> (winapp 0.8.0 and newer).</summary>
+    public bool UpstreamSupportsClickAt { get; set; } = true;
+
     public static string Element(
         string type,
         string name,
@@ -75,9 +81,15 @@ internal sealed class DoTestHost : IDisposable
         string? automationId = null,
         string? value = null,
         string? toggleState = null,
-        string children = "[]") =>
+        string children = "[]",
+        int x = 1,
+        int y = 1,
+        int width = 10,
+        int height = 10,
+        bool enabled = true,
+        bool offscreen = false) =>
         $$"""
-        {"type":"{{type}}","name":"{{name}}","selector":"{{selector}}","automationId":{{JsonSerializer.Serialize(automationId)}},"value":{{JsonSerializer.Serialize(value)}},"toggleState":{{JsonSerializer.Serialize(toggleState)}},"isEnabled":true,"isOffscreen":false,"x":1,"y":1,"width":10,"height":10,"children":{{children}}}
+        {"type":"{{type}}","name":"{{name}}","selector":"{{selector}}","automationId":{{JsonSerializer.Serialize(automationId)}},"value":{{JsonSerializer.Serialize(value)}},"toggleState":{{JsonSerializer.Serialize(toggleState)}},"isEnabled":{{JsonSerializer.Serialize(enabled)}},"isOffscreen":{{JsonSerializer.Serialize(offscreen)}},"x":{{x}},"y":{{y}},"width":{{width}},"height":{{height}},"children":{{children}}}
         """;
 
     public static string DefaultTree() =>
@@ -120,8 +132,40 @@ internal sealed class DoTestHost : IDisposable
             $$"""{"hwnd":{{window.Hwnd}},"processId":{{pid}},"title":{{JsonSerializer.Serialize(window.Title)}},"className":"W","width":800,"height":600,"ownerHwnd":0,"isForeground":true}""")) + "]";
     }
 
-    private string InspectJson(long hwnd) =>
-        $$"""{"windows":[{"hwnd":{{hwnd}},"elements":{{Trees.GetValueOrDefault(hwnd, "[]")}} }]}""";
+    /// <summary>Whole-window inspect, or (like upstream <c>ui inspect &lt;selector&gt;</c>) only the matching elements.</summary>
+    private WinAppResult Inspect(IReadOnlyList<string> arguments)
+    {
+        var hwnd = ScriptedWinAppClient.HwndOf(arguments);
+        var tree = Trees.GetValueOrDefault(hwnd, "[]");
+        var selector = arguments[2];
+        if (selector.StartsWith('-'))
+        {
+            return ScriptedWinAppClient.Ok(InspectJson(hwnd, tree));
+        }
+
+        using var document = JsonDocument.Parse(tree);
+        var matches = new List<string>();
+        CollectBySelector(document.RootElement, selector, matches);
+        return matches.Count == 0
+            ? ScriptedWinAppClient.Error("element_not_found", $"No element matches {selector}.")
+            : ScriptedWinAppClient.Ok(InspectJson(hwnd, "[" + string.Join(',', matches) + "]"));
+    }
+
+    private static void CollectBySelector(JsonElement elements, string selector, ICollection<string> matches)
+    {
+        foreach (var element in elements.EnumerateArray())
+        {
+            if (element.GetProperty("selector").GetString() == selector)
+            {
+                matches.Add(element.GetRawText());
+            }
+
+            CollectBySelector(element.GetProperty("children"), selector, matches);
+        }
+    }
+
+    private static string InspectJson(long hwnd, string elements) =>
+        $$"""{"windows":[{"hwnd":{{hwnd}},"elements":{{elements}} }]}""";
 
     private WinAppResult WaitFor(IReadOnlyList<string> arguments)
     {

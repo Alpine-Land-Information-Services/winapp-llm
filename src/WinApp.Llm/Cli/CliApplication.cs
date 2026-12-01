@@ -278,6 +278,7 @@ internal static class CliApplication
         command.Subcommands.Add(BuildDoAction(runtime, "set-value", "Set one UIA value.", requiresRef: true, valueName: "value"));
         command.Subcommands.Add(BuildDoAction(runtime, "keys", "Send keys to the focused or selected element.", requiresRef: false, valueName: "keys"));
         command.Subcommands.Add(BuildDoAction(runtime, "click", "Click one element with real mouse input.", requiresRef: true, valueName: null));
+        command.Subcommands.Add(BuildDoAction(runtime, "click-point", "Click one screen point inside an element with real mouse input, e.g. on a custom-drawn canvas.", requiresRef: true, valueName: "point"));
         return command;
     }
 
@@ -301,7 +302,12 @@ internal static class CliApplication
         {
             value = new Argument<string>(valueName)
             {
-                Description = action == "keys" ? "Keys or text to send." : "Value to set.",
+                Description = action switch
+                {
+                    "keys" => "Keys or text to send.",
+                    "click-point" => "Screen point x,y in physical pixels (as in BoundingRectangle); must lie inside the ref's bounds.",
+                    _ => "Value to set.",
+                },
             };
             command.Arguments.Add(value);
         }
@@ -325,7 +331,8 @@ internal static class CliApplication
         command.Options.Add(sessionOption);
         command.Options.Add(expect);
         command.Options.Add(timeout);
-        if (action is "click" or "keys")
+        var realInput = action is "click" or "click-point" or "keys";
+        if (realInput)
         {
             command.Options.Add(allowInput);
         }
@@ -344,7 +351,7 @@ internal static class CliApplication
                     valueValue,
                     parseResult.GetValue(expect) ?? [],
                     parseResult.GetValue(timeout),
-                    action is "click" or "keys" && parseResult.GetValue(allowInput),
+                    realInput && parseResult.GetValue(allowInput),
                     action == "keys" ? parseResult.GetValue(via) ?? "post-message" : "post-message",
                     parseResult.GetValue(max)),
                 cancellationToken).ConfigureAwait(false);
@@ -452,22 +459,28 @@ internal static class CliApplication
         {
             var session = await LoadSessionAsync(runtime.Store, sessionId, cancellationToken).ConfigureAwait(false);
             var result = await runtime.Do.RunAsync(session, request, cancellationToken).ConfigureAwait(false);
-            CliJson.WriteResult("do", result.ExitCode == 0, new Dictionary<string, object?>
+            var fields = new Dictionary<string, object?>
             {
                 ["session"] = session.Id,
                 ["action"] = result.Action,
                 ["tier"] = result.Tier,
                 ["target"] = result.Target,
-                ["before"] = result.Before,
-                ["delivered"] = result.Delivered,
-                ["after"] = result.After,
-                ["diff"] = result.Diff,
-                ["expect"] = result.Expect,
-                ["settle"] = result.Settle,
-                ["paused"] = result.Paused,
-                ["evidence"] = result.Evidence,
-                ["warnings"] = result.Warnings,
-            });
+            };
+            if (result.Point is not null)
+            {
+                fields["point"] = result.Point;
+            }
+
+            fields["before"] = result.Before;
+            fields["delivered"] = result.Delivered;
+            fields["after"] = result.After;
+            fields["diff"] = result.Diff;
+            fields["expect"] = result.Expect;
+            fields["settle"] = result.Settle;
+            fields["paused"] = result.Paused;
+            fields["evidence"] = result.Evidence;
+            fields["warnings"] = result.Warnings;
+            CliJson.WriteResult("do", result.ExitCode == 0, fields);
             return result.ExitCode;
         }
         catch (WinAppLlmException exception)

@@ -1,0 +1,312 @@
+using WinApp.Llm.Core;
+using Xunit;
+
+namespace WinApp.Llm.Tests.DoAndShot;
+
+/// <summary>
+/// <c>do click-point</c>: a real mouse click at a screen point inside one element, for custom-drawn canvases that
+/// UI Automation exposes as a single pane. The canvas used here occupies x 100..149, y 200..239.
+/// </summary>
+public sealed class DoClickPointTests
+{
+    private const string Canvas = "pane-map-9999";
+    private const string InsidePoint = "110,210";
+
+    [Fact]
+    public async Task WithoutAllowInput_IsRefusedBeforeAnyUpstreamCall()
+    {
+        using var host = HostWithCanvas();
+
+        var exception = await RefusedAsync(host, ClickPoint(InsidePoint, allowInput: false));
+
+        Assert.Equal("input_not_allowed", exception.Code);
+        Assert.Contains("mouse", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(host.Client.Calls);
+        Assert.Equal(1, host.Session.NextSnapshotNumber);
+    }
+
+    [Fact]
+    public async Task UpstreamWithoutClickAt_IsRefusedBeforeAnySnapshot()
+    {
+        using var tooOld = HostWithCanvas();
+        tooOld.UpstreamSupportsClickAt = false;
+        using var broken = HostWithCanvas();
+        broken.Client.On("--cli-schema", _ => ScriptedWinAppClient.Error("failed", "schema unavailable"));
+
+        foreach (var host in new[] { tooOld, broken })
+        {
+            var exception = await RefusedAsync(host, ClickPoint(InsidePoint));
+
+            Assert.Equal("upstream_unsupported", exception.Code);
+            Assert.Contains("0.8.0", exception.Message, StringComparison.Ordinal);
+            Assert.Contains("Upgrade", exception.RecoveryHint, StringComparison.Ordinal);
+            Assert.Equal(["ui", "--cli-schema"], Assert.Single(host.Client.Calls));
+            Assert.Equal(1, host.Session.NextSnapshotNumber);
+        }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("110")]
+    [InlineData("110,")]
+    [InlineData(",210")]
+    [InlineData("110;210")]
+    [InlineData("110,210,5")]
+    [InlineData("110.5,210")]
+    [InlineData("left,top")]
+    [InlineData("99999999999,210")]
+    public async Task MalformedPoint_IsRejectedBeforeAnyUpstreamCall(string point)
+    {
+        using var host = HostWithCanvas();
+
+        var exception = await RefusedAsync(host, ClickPoint(point));
+
+        Assert.Equal("invalid_point", exception.Code);
+        Assert.Empty(host.Client.Calls);
+    }
+
+    [Fact]
+    public async Task MissingPointOrRef_IsRejectedBeforeAnyUpstreamCall()
+    {
+        using var host = HostWithCanvas();
+
+        var noPoint = await RefusedAsync(host, new DoRequest("click-point", Canvas, null, [], AllowInput: true));
+        var noRef = await RefusedAsync(host, new DoRequest("click-point", " ", InsidePoint, [], AllowInput: true));
+
+        Assert.Equal("missing_argument", noPoint.Code);
+        Assert.Equal("missing_argument", noRef.Code);
+        Assert.Empty(host.Client.Calls);
+    }
+
+    [Theory]
+    [InlineData("100,200")]
+    [InlineData("149,239")]
+    [InlineData(" 125 , 220 ")]
+    public async Task PointOnOrInsideTheBounds_IsDelivered(string point)
+    {
+        using var host = HostWithCanvas();
+
+        var result = await host.Do.RunAsync(host.Session, ClickPoint(point), CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.True(result.Delivered.Ok);
+        var normalized = point.Replace(" ", "", StringComparison.Ordinal);
+        Assert.Equal(
+            ["ui", "click", "--at", normalized, "-w", DoTestHost.MainHwnd.ToString(), "--json"],
+            Assert.Single(host.Client.CallsTo("click")));
+    }
+
+    [Theory]
+    [InlineData("99,200")]
+    [InlineData("100,199")]
+    [InlineData("150,200")]
+    [InlineData("100,240")]
+    [InlineData("-110,210")]
+    public async Task PointOutsideTheBounds_IsRefusedWithoutInput(string point)
+    {
+        using var host = HostWithCanvas();
+
+        var exception = await RefusedAsync(host, ClickPoint(point));
+
+        Assert.Equal("point_out_of_bounds", exception.Code);
+        Assert.Contains("100,200,50,40", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("No input was sent", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(host.Client.CallsTo("click"));
+    }
+
+    [Fact]
+    public async Task NegativeScreenCoordinates_AreDelivered()
+    {
+        using var host = HostWithCanvas(CanvasElement(x: -300, y: -50));
+
+        var result = await host.Do.RunAsync(host.Session, ClickPoint("-290,-40"), CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(
+            ["ui", "click", "--at", "-290,-40", "-w", DoTestHost.MainHwnd.ToString(), "--json"],
+            Assert.Single(host.Client.CallsTo("click")));
+    }
+
+    [Fact]
+    public async Task Delivers_ThroughTheDoPipeline_AndRecordsThePoint()
+    {
+        using var host = HostWithCanvas();
+        host.Client.On("click", _ =>
+        {
+            host.Trees[DoTestHost.MainHwnd] = "[" + CanvasElement() + "," + DoTestHost.Element("Text", "Feature selected", "txt-status-1111") + "]";
+            return ScriptedWinAppClient.Ok(
+                $$"""{"elementId":"","clickType":"click","x":120,"y":215,"hwnd":{{DoTestHost.MainHwnd}},"warnings":["Pointer was already down."]}""");
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session,
+            ClickPoint("120,215", expect: "appears:Feature selected"),
+            CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal("click-point", result.Action);
+        Assert.Equal("T2", result.Tier);
+        Assert.Equal(new DoTarget(Canvas, "Pane", "Map", DoTestHost.MainHwnd), result.Target);
+        Assert.NotNull(result.Point);
+        Assert.Equal((120, 215), (result.Point.X, result.Point.Y));
+        Assert.Equal(new double[] { 100, 200, 50, 40 }, result.Point.TargetBounds);
+        Assert.True(result.Delivered.Ok);
+        Assert.Equal("mouse:click-point", result.Delivered.Via);
+        Assert.Equal(["Pointer was already down."], result.Delivered.Warnings);
+        Assert.Equal(1, result.Before.Snap);
+        Assert.Equal(2, result.After.Snap);
+        Assert.True(result.Expect!.Met);
+        Assert.Empty(result.Expect.PreSatisfied);
+        Assert.Contains(result.Diff.Top, row => row is { Kind: "added", Ref: "txt-status-1111" });
+        Assert.NotNull(result.Evidence.Before);
+        Assert.NotNull(result.Evidence.After);
+
+        // The stability probe of the target is the last upstream call before real input.
+        var calls = host.Client.Calls;
+        var click = calls.FindIndex(call => call.Count > 1 && call[1] == "click");
+        Assert.Equal(["ui", "inspect", Canvas, "-w", DoTestHost.MainHwnd.ToString(), "--depth", "0", "--json"], calls[click - 1]);
+
+        var line = Assert.Single(host.LogLines());
+        Assert.Contains("\"action\":\"click-point\"", line, StringComparison.Ordinal);
+        Assert.Contains("\"point\":\"120,215\"", line, StringComparison.Ordinal);
+        Assert.Contains("\"tier\":\"T2\"", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TargetsTheElementsOwnWindow_NotThePinnedMainWindow()
+    {
+        using var host = new DoTestHost();
+        host.OpenPopup("Map", "[" + CanvasElement() + "]");
+        host.Client.On("click", _ => ClickOk(DoTestHost.PopupHwnd));
+
+        var result = await host.Do.RunAsync(host.Session, ClickPoint(InsidePoint), CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(DoTestHost.PopupHwnd, result.Target.Hwnd);
+        Assert.Equal(
+            ["ui", "click", "--at", InsidePoint, "-w", DoTestHost.PopupHwnd.ToString(), "--json"],
+            Assert.Single(host.Client.CallsTo("click")));
+        Assert.Contains(host.Client.CallsTo("inspect"), call => call[2] == Canvas && ScriptedWinAppClient.HwndOf(call) == DoTestHost.PopupHwnd);
+    }
+
+    [Fact]
+    public async Task UpstreamRefusal_IsReportedAsUndelivered_WithTheAfterSnapshot()
+    {
+        using var host = HostWithCanvas();
+        host.Client.On("click", _ => ScriptedWinAppClient.Error("foreground_not_target", "Another window holds the foreground."));
+
+        var result = await host.Do.RunAsync(host.Session, ClickPoint(InsidePoint), CancellationToken.None);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.False(result.Delivered.Ok);
+        Assert.Equal("foreground_not_target", result.Delivered.Code);
+        Assert.Equal(2, result.After.Snap);
+    }
+
+    public static TheoryData<string, string> UnavailableTargets => new()
+    {
+        { "[" + DoTestHost.Element("Button", "Save", "btn-save-bbbb") + "]", "element_not_found" },
+        { "[" + CanvasElement() + "," + CanvasElement(x: 300) + "]", "ref_ambiguous" },
+        { "[" + CanvasElement(enabled: false) + "]", "target_not_clickable" },
+        { "[" + CanvasElement(offscreen: true) + "]", "target_not_clickable" },
+        { "[" + CanvasElement(width: 0) + "]", "target_not_clickable" },
+    };
+
+    [Theory]
+    [MemberData(nameof(UnavailableTargets))]
+    public async Task StaleAmbiguousOrUnavailableTarget_IsRefusedWithoutInput(string tree, string expectedCode)
+    {
+        using var host = HostWithCanvas();
+        host.Trees[DoTestHost.MainHwnd] = tree;
+
+        var exception = await RefusedAsync(host, ClickPoint(InsidePoint));
+
+        Assert.Equal(expectedCode, exception.Code);
+        Assert.Contains("No input was sent", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(host.Client.CallsTo("click"));
+    }
+
+    public static TheoryData<string, string> Drift => new()
+    {
+        // The window moved 5 px: the point is still inside the element, but no longer where the caller aimed.
+        { "[" + CanvasElement(x: 95) + "]", "100,200,50,40 -> 95,200,50,40" },
+        { "[" + CanvasElement(height: 60) + "]", "moved or resized" },
+        { "[" + CanvasElement(enabled: false) + "]", "became disabled" },
+        { "[" + CanvasElement(offscreen: true) + "]", "went offscreen" },
+        { "[" + DoTestHost.Element("Button", "Save", "btn-save-bbbb") + "]", "no longer resolves" },
+        { "[" + CanvasElement() + "," + CanvasElement(x: 300) + "]", "more than one element" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Drift))]
+    public async Task TargetDriftAfterTheBeforeSnapshot_IsRefusedWithoutInput(string driftedTree, string expectedDetail)
+    {
+        using var host = HostWithCanvas();
+        var inspects = 0;
+        host.BeforeInspect = () =>
+        {
+            // Inspect 1 is the before snapshot; inspect 2 is the pre-delivery probe.
+            if (++inspects == 2)
+            {
+                host.Trees[DoTestHost.MainHwnd] = driftedTree;
+            }
+        };
+
+        var exception = await RefusedAsync(host, ClickPoint(InsidePoint));
+
+        Assert.Equal("target_moved", exception.Code);
+        Assert.Contains(expectedDetail, exception.Message, StringComparison.Ordinal);
+        Assert.Contains("No input was sent", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(2, inspects);
+        Assert.Empty(host.Client.CallsTo("click"));
+    }
+
+    [Fact]
+    public async Task PinnedWindowReassignedAfterTheBeforeSnapshot_IsRefusedWithoutInput()
+    {
+        using var host = HostWithCanvas();
+        var snapshotTaken = false;
+        host.BeforeInspect = () => snapshotTaken = true;
+        host.Client.On(
+            arguments => snapshotTaken && arguments.Count > 1 && arguments[1] == "status",
+            _ => ScriptedWinAppClient.Ok(
+                $$"""{"processId":{{Environment.ProcessId + 1}},"processName":"other","windowTitle":"Other","hwnd":{{DoTestHost.MainHwnd}} }"""));
+
+        var exception = await RefusedAsync(host, ClickPoint(InsidePoint));
+
+        Assert.Equal("target_changed", exception.Code);
+        Assert.Empty(host.Client.CallsTo("click"));
+    }
+
+    private static DoTestHost HostWithCanvas(string? canvas = null)
+    {
+        var host = new DoTestHost();
+        host.Trees[DoTestHost.MainHwnd] = "[" + (canvas ?? CanvasElement()) + "]";
+        host.Client.On("click", _ => ClickOk(DoTestHost.MainHwnd));
+        return host;
+    }
+
+    private static string CanvasElement(
+        int x = 100,
+        int y = 200,
+        int width = 50,
+        int height = 40,
+        bool enabled = true,
+        bool offscreen = false) =>
+        DoTestHost.Element("Pane", "Map", Canvas, x: x, y: y, width: width, height: height, enabled: enabled, offscreen: offscreen);
+
+    private static DoRequest ClickPoint(string point, bool allowInput = true, string? expect = null) =>
+        new("click-point", Canvas, point, expect is null ? [] : [expect], AllowInput: allowInput);
+
+    private static WinAppResult ClickOk(long hwnd) =>
+        ScriptedWinAppClient.Ok($$"""{"elementId":"","clickType":"click","x":0,"y":0,"hwnd":{{hwnd}} }""");
+
+    /// <summary>Every refusal is a safety refusal: exit code 2, thrown before real input.</summary>
+    private static async Task<WinAppLlmException> RefusedAsync(DoTestHost host, DoRequest request)
+    {
+        var exception = await Assert.ThrowsAsync<WinAppLlmException>(() =>
+            host.Do.RunAsync(host.Session, request, CancellationToken.None));
+        Assert.Equal(2, exception.ExitCode);
+        return exception;
+    }
+}

@@ -42,20 +42,21 @@ captured before another reasoning round can dismiss them.
 
 ## Install winapp-llm
 
-On Windows 10 19041 or newer, install the pinned v0.2.1 release from PowerShell:
+On Windows 10 19041 or newer, install the pinned v0.3.0 release from PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/Alpine-Land-Information-Services/winapp-llm/v0.2.1/install.ps1 | iex
+irm https://raw.githubusercontent.com/Alpine-Land-Information-Services/winapp-llm/v0.3.0/install.ps1 | iex
 ```
 
 The installer downloads and verifies the self-contained `win-x64` release,
 installs `winapp-llm.exe` and its license under
 `%LOCALAPPDATA%\Programs\winapp-llm`, adds that directory to the user and
 current-process `PATH`, and runs `winapp-llm doctor`. If Microsoft `winapp` is
-not already available, the installer obtains it through WinGet. It does not
-require administrator access, npm, or a .NET installation.
+missing or older than 0.8.0, the installer installs or upgrades it through
+WinGet, so every command including `do click-point` works afterwards. It does
+not require administrator access, npm, or a .NET installation.
 
-For a manual installation, download `winapp-llm-v0.2.1-win-x64.zip` from the
+For a manual installation, download `winapp-llm-v0.3.0-win-x64.zip` from the
 [latest GitHub release](https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/latest),
 extract it, put the directory on `PATH`, and install Microsoft `winapp` 0.6.1
 or newer if needed (`do click-point` needs 0.8.0 or newer):
@@ -163,8 +164,7 @@ was checked against.
 
 `click-point` requires Microsoft `winapp` 0.8.0 or newer and reports
 `upstream_unsupported` on older versions; upgrade with
-`winget upgrade --id Microsoft.WinAppCli --exact`. It is newer than the pinned
-v0.2.1 release, so build from source to use it until the next release.
+`winget upgrade --id Microsoft.WinAppCli --exact`.
 
 Compare stored snapshots or locate the evidence log:
 

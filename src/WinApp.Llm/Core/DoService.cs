@@ -15,7 +15,8 @@ internal sealed record DoRequest(
     bool AllowInput = false,
     string Via = "post-message",
     int MaxDiffRows = 20,
-    string? HeldKey = null);
+    string? HeldKey = null,
+    bool RightClick = false);
 
 internal sealed class DoResult
 {
@@ -166,7 +167,11 @@ internal sealed partial class DoService
 
         if (plan.Point is not null)
         {
-            await EnsurePointAtSupportedAsync(plan.Action is "hover-point" or "hover-path" ? "hover" : "click", plan.Action == "hover-path", cancellationToken).ConfigureAwait(false);
+            await EnsurePointAtSupportedAsync(
+                plan.Action is "hover-point" or "hover-path" ? "hover" : "click",
+                plan.Action == "hover-path",
+                plan.RightClick,
+                cancellationToken).ConfigureAwait(false);
         }
 
         var warnings = new List<string>();
@@ -276,7 +281,7 @@ internal sealed partial class DoService
     }
 
     /// <summary>Point actions require the corresponding upstream coordinate operation.</summary>
-    private async Task EnsurePointAtSupportedAsync(string verb, bool path, CancellationToken cancellationToken)
+    private async Task EnsurePointAtSupportedAsync(string verb, bool path, bool rightClick, CancellationToken cancellationToken)
     {
         var result = await _client.RunAsync(["ui", "--cli-schema"], ownerId: null, cancellationToken).ConfigureAwait(false);
         if (result.Succeeded && TryParse(result.StandardOutput, out var document))
@@ -290,7 +295,8 @@ internal sealed partial class DoService
                     && click.ValueKind == JsonValueKind.Object
                     && click.TryGetProperty("options", out var options)
                     && options.ValueKind == JsonValueKind.Object
-                    && (path ? options.TryGetProperty("--path", out _) && options.TryGetProperty("--hold-key", out _) : options.TryGetProperty("--at", out _)))
+                    && (path ? options.TryGetProperty("--path", out _) && options.TryGetProperty("--hold-key", out _) : options.TryGetProperty("--at", out _))
+                    && (!rightClick || options.TryGetProperty("--right", out _)))
                 {
                     return;
                 }
@@ -299,8 +305,9 @@ internal sealed partial class DoService
 
         throw new WinAppLlmException(
             "upstream_unsupported",
-            $"The installed winapp does not support the requested {verb} coordinate operation. No input was sent.",
+            $"The installed winapp does not support the requested {verb} coordinate operation{(rightClick ? " with --right" : "")}. No input was sent.",
             path ? "Install a winapp build that supports hover --path and --hold-key, then run winapp-llm doctor."
+                : rightClick ? "Install a winapp build that supports click --at and --right, then run winapp-llm doctor."
                 : "Upgrade Microsoft.WinAppCli to 0.8.0 or newer, then run winapp-llm doctor.",
             2);
     }
@@ -637,10 +644,38 @@ internal sealed partial class DoService
             return null;
         }
 
-        var hwnds = diff.Windows.Added.Select(window => window.Hwnd).ToHashSet();
-        var texts = diff.Windows.Added.Select(window => window.Title)
-            .Concat(after.Elements.Where(element => hwnds.Contains(element.Hwnd)).Select(element => element.Name ?? ""));
-        return texts.Any(text => DestructiveLanguage().IsMatch(text)) ? "confirmation_dialog" : null;
+        var elementsByWindow = after.Elements.ToLookup(element => element.Hwnd);
+        foreach (var window in diff.Windows.Added)
+        {
+            if (DestructiveLanguage().IsMatch(window.Title))
+            {
+                return "confirmation_dialog";
+            }
+
+            var elements = elementsByWindow[window.Hwnd];
+            var commandMenu = string.IsNullOrWhiteSpace(window.Title)
+                && elements.Any(element => element is { Type: "Menu", AncestorPath.Length: 0 })
+                && elements.All(element => element.Type is "Menu" or "MenuItem" or "Separator");
+            if (!commandMenu && elements.Any(HasDestructiveLabel))
+            {
+                return "confirmation_dialog";
+            }
+        }
+
+        return null;
+    }
+
+    private static bool HasDestructiveLabel(ElementSnapshot element)
+    {
+        if (element.Name is not { } name || !DestructiveLanguage().IsMatch(name))
+        {
+            return false;
+        }
+
+        // Some editors expose their internal button descriptors as qualified type names.
+        return !(element.Type == "DataItem"
+            && element.AncestorPath.Any(ancestor => ancestor.StartsWith("Edit:", StringComparison.Ordinal))
+            && QualifiedTypeName().IsMatch(name));
     }
 
     private static DoDiffDigest Digest(SnapshotDiff diff, int maxRows)
@@ -715,8 +750,11 @@ internal sealed partial class DoService
     [GeneratedRegex("delete|remove|overwrite|replace|permanently|discard", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DestructiveLanguage();
 
+    [GeneratedRegex(@"^(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.CultureInvariant)]
+    private static partial Regex QualifiedTypeName();
+
     /// <summary>Validated action, its safety tier, and the upstream argument shape.</summary>
-    private sealed record ActionPlan(string Action, string? Ref, string? Value, string Via, int Tier, ScreenPoint? Point, IReadOnlyList<ScreenPoint>? Path, string? HeldKey)
+    private sealed record ActionPlan(string Action, string? Ref, string? Value, string Via, int Tier, ScreenPoint? Point, IReadOnlyList<ScreenPoint>? Path, string? HeldKey, bool RightClick)
     {
         public static ActionPlan Create(DoRequest request)
         {
@@ -728,6 +766,11 @@ internal sealed partial class DoService
                     $"Action '{request.Action}' is not supported.",
                     "Use invoke, set-value, keys, click, click-point, hover-point, or hover-path.",
                     2);
+            }
+
+            if (request.RightClick && action != "click-point")
+            {
+                throw new WinAppLlmException("invalid_option", "--right applies only to click-point.", null, 2);
             }
 
             if (action is "invoke" or "set-value" or "click" or "click-point" or "hover-point" or "hover-path" && string.IsNullOrWhiteSpace(request.Ref))
@@ -790,7 +833,7 @@ internal sealed partial class DoService
             }
 
             var tier = action is "click" or "click-point" or "hover-point" or "hover-path" || (action == "keys" && via == "send-input") ? 2 : 1;
-            return new ActionPlan(action, string.IsNullOrWhiteSpace(request.Ref) ? null : request.Ref.Trim(), request.Value, via, tier, point, path, request.HeldKey);
+            return new ActionPlan(action, string.IsNullOrWhiteSpace(request.Ref) ? null : request.Ref.Trim(), request.Value, via, tier, point, path, request.HeldKey, request.RightClick);
         }
 
         public IReadOnlyList<string> BuildArguments(long hwnd)
@@ -806,7 +849,9 @@ internal sealed partial class DoService
                     return ["ui", "click", Ref!, "-w", window, "--json"];
                 case "click-point":
                     // Upstream rejects a selector together with --at; the ref only scoped the checks above.
-                    return ["ui", "click", "--at", Point!.Value.ToString(), "-w", window, "--json"];
+                    return RightClick
+                        ? ["ui", "click", "--at", Point!.Value.ToString(), "--right", "-w", window, "--json"]
+                        : ["ui", "click", "--at", Point!.Value.ToString(), "-w", window, "--json"];
                 case "hover-point":
                     return ["ui", "hover", "--at", Point!.Value.ToString(), "-w", window, "--json"];
                 case "hover-path":
@@ -833,7 +878,7 @@ internal sealed partial class DoService
             "invoke" => $"uia:{pattern ?? "invoke"}",
             "set-value" => "uia:set-value",
             "click" => "mouse:click",
-            "click-point" => "mouse:click-point",
+            "click-point" => RightClick ? "mouse:click-point:right" : "mouse:click-point",
             "hover-point" => "mouse:hover-point",
             "hover-path" => "mouse:hover-path",
             _ => $"keys:{Via}",

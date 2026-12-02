@@ -153,12 +153,16 @@ the after snapshot and diff.
 the coordinate space of `BoundingRectangle` and of upstream `ui inspect`. It
 exists for custom-drawn surfaces that UI Automation exposes as one element,
 where `click <ref>` cannot choose a position inside it. It is T2 and requires
-`--allow-input`.
+`--allow-input`. It sends a left click by default. Pass `--right` to open a
+context menu or perform another right-click action. The installed upstream must
+also advertise `click --right`. An unsupported right click is refused before
+the first snapshot.
 
 The last pre-delivery check inspects the target window and requires the same unique ref, structural identity, availability and bounds; a selector-scoped inspect can resolve a different element when a name matches the ref.
 
 The point is passed to upstream `ui click --at x,y -w <hwnd>`, where `<hwnd>`
-is the window that contains the ref. Upstream rejects a selector combined with
+is the window that contains the ref. The wrapper forwards `--right` when set
+and records that delivery as `mouse:click-point:right`. Upstream rejects a selector combined with
 `--at`, and it clicks a point outside the target window with only a warning, so
 the ref serves solely as `winapp-llm`'s own guard. Before any input is sent, in
 this order:
@@ -213,7 +217,13 @@ embeds a full tree or image.
 - T2: mouse actions and `send-input` keys. Refuse without `--allow-input` using
   error code `input_not_allowed`.
 - T3: if an action creates a new window containing destructive confirmation
-  language, return `paused: confirmation_dialog` and never answer it.
+  language, return `paused: confirmation_dialog` and never answer it. An untitled
+  popup whose accessible tree consists only of a root Menu, menu items, and
+  separators is a command menu. Its menu labels alone do not trigger a
+  confirmation pause. A matching title or language in another new window
+  still triggers a pause. A qualified implementation type name exposed by a
+  DataItem within an editable control is metadata. Real button labels and
+  human-readable messages continue to be checked.
 
 The `--allow-input` flag records that the calling agent obtained user approval;
 upstream foreground and interactive-desktop guards remain authoritative.

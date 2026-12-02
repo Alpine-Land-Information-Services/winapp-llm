@@ -269,6 +269,51 @@ public sealed class DoServiceTests
         Assert.Equal(0, result.ExitCode);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UntitledMenuPausesOnlyWhenTheWindowAlsoContainsAConfirmationControl(bool includeButton)
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            var menu = DoTestHost.Element("Menu", "", "mnu-actions", children:
+                "[" + DoTestHost.Element("MenuItem", "Delete", "mnu-delete") + "]");
+            var button = includeButton
+                ? "," + DoTestHost.Element("Button", "Delete permanently", "btn-delete")
+                : "";
+            host.OpenPopup("", "[" + menu + button + "]");
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "btn-save-bbbb", null, ["appears:Delete"]),
+            CancellationToken.None);
+
+        Assert.Equal(includeButton ? "confirmation_dialog" : null, result.Paused);
+    }
+
+    [Theory]
+    [InlineData("Vendor.Editors.DeleteButtonInfo", false)]
+    [InlineData("Delete stored value permanently", true)]
+    public async Task EditorTypeMetadataDoesNotMaskDestructiveText(string label, bool shouldPause)
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            var editor = DoTestHost.Element("Edit", "Distance", "edt-distance", children:
+                "[" + DoTestHost.Element("DataItem", label, "dat-editor-action") + "]");
+            host.OpenPopup("Input coordinates", "[" + editor + "]");
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "btn-save-bbbb", null, ["appears:window:Input coordinates"]),
+            CancellationToken.None);
+
+        Assert.Equal(shouldPause ? "confirmation_dialog" : null, result.Paused);
+    }
+
     [Fact]
     public async Task InvalidRequests_AreRejectedBeforeAnySnapshot()
     {

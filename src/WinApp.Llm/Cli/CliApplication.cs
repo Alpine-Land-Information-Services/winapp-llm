@@ -316,6 +316,8 @@ internal static class CliApplication
 
         var heldKey = new Option<string?>("--hold-key") { Description = "Letter held while moving across the path." };
         if (action == "hover-path") command.Options.Add(heldKey);
+        var rightClick = new Option<bool>("--right") { Description = "Send a right click at the validated point." };
+        if (action == "click-point") command.Options.Add(rightClick);
         var target = new Option<string?>("--target") { Description = "Element ref that receives keys; defaults to the focused element." };
         var sessionOption = SessionOption();
         var expect = new Option<string[]>("--expect")
@@ -358,7 +360,8 @@ internal static class CliApplication
                     realInput && parseResult.GetValue(allowInput),
                     action == "keys" ? parseResult.GetValue(via) ?? "post-message" : "post-message",
                     parseResult.GetValue(max),
-                    action == "hover-path" ? parseResult.GetValue(heldKey) : null),
+                    action == "hover-path" ? parseResult.GetValue(heldKey) : null,
+                    action == "click-point" && parseResult.GetValue(rightClick)),
                 cancellationToken).ConfigureAwait(false);
         });
         return command;

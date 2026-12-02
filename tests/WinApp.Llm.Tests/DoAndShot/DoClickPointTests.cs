@@ -125,6 +125,49 @@ public sealed class DoClickPointTests
         }
     }
 
+    [Fact]
+    public async Task RightClick_IsRefusedWithoutApproval()
+    {
+        using var host = HostWithCanvas();
+
+        var request = ClickPoint(InsidePoint, allowInput: false) with { RightClick = true };
+        var exception = await RefusedAsync(host, request);
+
+        Assert.Equal("input_not_allowed", exception.Code);
+        Assert.Empty(host.Client.Calls);
+    }
+
+    [Fact]
+    public async Task RightClickWithoutUpstreamSupport_DoesNotFallBackToLeftClick()
+    {
+        using var host = HostWithCanvas();
+
+        var exception = await RefusedAsync(host, ClickPoint(InsidePoint) with { RightClick = true });
+
+        Assert.Equal("upstream_unsupported", exception.Code);
+        Assert.Contains("--right", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(["ui", "--cli-schema"], Assert.Single(host.Client.Calls));
+        Assert.Equal(1, host.Session.NextSnapshotNumber);
+    }
+
+    [Fact]
+    public async Task RightClick_UsesTheValidatedPointAndRecordsItsDelivery()
+    {
+        using var host = HostWithCanvas();
+        host.Client.On("--cli-schema", _ => ScriptedWinAppClient.Ok(
+            """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--at":{},"--right":{}}}}}"""));
+
+        var result = await host.Do.RunAsync(
+            host.Session, ClickPoint(InsidePoint) with { RightClick = true }, CancellationToken.None);
+
+        Assert.True(result.Delivered.Ok);
+        Assert.Equal("mouse:click-point:right", result.Delivered.Via);
+        Assert.Equal(
+            ["ui", "click", "--at", InsidePoint, "--right", "-w", DoTestHost.MainHwnd.ToString(), "--json"],
+            Assert.Single(host.Client.CallsTo("click")));
+        Assert.Contains("mouse:click-point:right", Assert.Single(host.LogLines()), StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("110")]

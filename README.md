@@ -173,6 +173,16 @@ click, and a window that moved after you read the rectangle shifts where the
 point lands. The result's `point.targetBounds` reports the rectangle the point
 was checked against.
 
+Pass `--right` to open a context menu at the chosen point:
+
+```powershell
+winapp-llm do click-point <canvas-selector> 640,480 -s $session --right --allow-input `
+    --expect 'appears:Context menu'
+```
+
+Right clicks use the same target and approval checks as left clicks and require
+the upstream `click --right` option.
+
 To move the pointer without clicking, use `do hover-point <canvas-selector> 640,480 -s $session --allow-input`. It uses the same target, bounds, foreground, and input-approval checks as `click-point`, and requires upstream `hover --at`. It does not hold a key during pointer movement. Verify the application state after the move.
 
 To hold a letter while moving through multiple points, use `do hover-path <canvas-selector> "100,200 300,200" --hold-key h -s $session --allow-input`. This requires a WinApp build supporting `hover --path` and `--hold-key`. The key is released after the gesture; if release fails, release it manually.

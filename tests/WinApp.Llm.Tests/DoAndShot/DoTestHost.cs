@@ -87,9 +87,10 @@ internal sealed class DoTestHost : IDisposable
         int width = 10,
         int height = 10,
         bool enabled = true,
-        bool offscreen = false) =>
+        bool offscreen = false,
+        bool invokable = false) =>
         $$"""
-        {"type":"{{type}}","name":"{{name}}","selector":"{{selector}}","automationId":{{JsonSerializer.Serialize(automationId)}},"value":{{JsonSerializer.Serialize(value)}},"toggleState":{{JsonSerializer.Serialize(toggleState)}},"isEnabled":{{JsonSerializer.Serialize(enabled)}},"isOffscreen":{{JsonSerializer.Serialize(offscreen)}},"x":{{x}},"y":{{y}},"width":{{width}},"height":{{height}},"children":{{children}}}
+        {"type":"{{type}}","name":"{{name}}","selector":"{{selector}}","automationId":{{JsonSerializer.Serialize(automationId)}},"value":{{JsonSerializer.Serialize(value)}},"toggleState":{{JsonSerializer.Serialize(toggleState)}},"isEnabled":{{JsonSerializer.Serialize(enabled)}},"isOffscreen":{{JsonSerializer.Serialize(offscreen)}},"isInvokable":{{JsonSerializer.Serialize(invokable)}},"x":{{x}},"y":{{y}},"width":{{width}},"height":{{height}},"children":{{children}}}
         """;
 
     public static string DefaultTree() =>

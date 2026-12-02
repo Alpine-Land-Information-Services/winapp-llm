@@ -16,7 +16,8 @@ internal sealed record DoRequest(
     string Via = "post-message",
     int MaxDiffRows = 20,
     string? HeldKey = null,
-    bool RightClick = false);
+    bool RightClick = false,
+    long? WindowHwnd = null);
 
 internal sealed class DoResult
 {
@@ -176,13 +177,16 @@ internal sealed partial class DoService
 
         var warnings = new List<string>();
         var before = await _snapshots.TakeAsync(session, scope: null, persist: true, cancellationToken).ConfigureAwait(false);
-        var pointTarget = plan.Point is { } point ? ResolvePointTarget(before, plan.Ref!, point) : null;
-        if (plan.Path is not null)
-            foreach (var pathPoint in plan.Path)
-                ResolvePointTarget(before, plan.Ref!, pathPoint);
-        var target = pointTarget is null
+        var pointTarget = plan.Point is { } point
+            ? ResolvePointTarget(before, plan.Ref!, request.WindowHwnd, point, plan.Path)
+            : null;
+        var scopedInvoke = plan.Action == "invoke" && request.WindowHwnd is { } window
+            ? ResolveScopedInvokeTarget(before, plan.Ref!, window)
+            : null;
+        var targetElement = pointTarget ?? scopedInvoke;
+        var target = targetElement is null
             ? ResolveTarget(session, before, plan)
-            : new DoTarget(pointTarget.Ref, pointTarget.Type, pointTarget.Name, pointTarget.Hwnd);
+            : new DoTarget(targetElement.Ref, targetElement.Type, targetElement.Name, targetElement.Hwnd);
         var beforeShot = await CaptureEvidenceAsync(session, before.Number, warnings, cancellationToken).ConfigureAwait(false);
         if (pointTarget is not null)
         {
@@ -190,7 +194,27 @@ internal sealed partial class DoService
             await EnsurePointTargetUnchangedAsync(session, pointTarget, cancellationToken).ConfigureAwait(false);
         }
 
-        var delivered = await DeliverAsync(session, plan, target.Hwnd, cancellationToken).ConfigureAwait(false);
+        if (scopedInvoke is not null)
+        {
+            var current = await _snapshots.TakeAsync(
+                session, new SnapshotScope(scopedInvoke.Hwnd), persist: false, cancellationToken).ConfigureAwait(false);
+            var candidate = ResolveScopedInvokeTarget(current, plan.Ref!, scopedInvoke.Hwnd);
+            if (candidate.Name != scopedInvoke.Name || candidate.Type != scopedInvoke.Type
+                || candidate.ClassName != scopedInvoke.ClassName
+                || !candidate.AncestorPath.SequenceEqual(scopedInvoke.AncestorPath))
+            {
+                throw new WinAppLlmException(
+                    "target_changed",
+                    $"Element '{plan.Ref}' changed identity in window {scopedInvoke.Hwnd}. No action was delivered.",
+                    "Run find in the requested window and verify the target again.",
+                    2);
+            }
+
+            scopedInvoke = candidate;
+            target = target with { Ref = candidate.Ref };
+        }
+
+        var delivered = await DeliverAsync(session, plan, target, scopedInvoke, cancellationToken).ConfigureAwait(false);
 
         var waitedMs = 0;
         DoSettleResult? settle = null;
@@ -240,6 +264,7 @@ internal sealed partial class DoService
                 action = plan.Action,
                 tier = result.Tier,
                 @ref = target.Ref,
+                hwnd = target.Hwnd,
                 point = plan.Point?.ToString(),
                 path = plan.Path is null ? null : string.Join(" ", plan.Path),
                 heldKey = plan.HeldKey,
@@ -312,35 +337,69 @@ internal sealed partial class DoService
             2);
     }
 
-    /// <summary>
-    /// A point click bypasses upstream element targeting, so the ref must identify exactly one visible, enabled
-    /// element of the before snapshot whose screen bounds contain the point. Anything else is refused, never guessed.
-    /// </summary>
-    private static ElementSnapshot ResolvePointTarget(SnapshotDocument before, string elementRef, ScreenPoint point)
+    private static ElementSnapshot ResolveUniqueTarget(
+        SnapshotDocument before, string elementRef, long? hwnd, bool allowExactName = false)
     {
-        var matches = before.Elements
+        var elements = before.Elements.Where(element => hwnd is null || element.Hwnd == hwnd);
+        var matches = elements
             .Where(element => string.Equals(element.Ref, elementRef, StringComparison.OrdinalIgnoreCase))
             .Take(2)
-            .ToList();
-        if (matches.Count == 0)
+            .ToArray();
+        if (matches.Length == 0 && allowExactName)
+        {
+            matches = elements
+                .Where(element => string.Equals(element.Name, elementRef, StringComparison.OrdinalIgnoreCase))
+                .Take(2)
+                .ToArray();
+        }
+
+        var scope = hwnd is { } window ? $" in window {window}" : "";
+        if (matches.Length == 0)
         {
             throw new WinAppLlmException(
                 "element_not_found",
-                $"Element '{elementRef}' is absent from snapshot {before.Number}. No input was sent.",
-                "Run find for a current ref, then retry.",
+                $"Element '{elementRef}' is absent from snapshot {before.Number}{scope}. No input was sent.",
+                "Run find for the current ref and HWND, then retry.",
                 2);
         }
 
-        if (matches.Count > 1)
+        if (matches.Length > 1)
         {
             throw new WinAppLlmException(
                 "ref_ambiguous",
-                $"Ref '{elementRef}' identifies more than one element in snapshot {before.Number}. No input was sent.",
-                "Run a narrower find and use a ref that identifies one element.",
+                $"Ref '{elementRef}' identifies more than one element in snapshot {before.Number}{scope}. No input was sent.",
+                hwnd is null ? "Use --window with the intended HWND from find, or use a unique ref."
+                    : "Use a ref that identifies exactly one element in the requested window.",
                 2);
         }
 
-        var element = matches[0];
+        return matches[0];
+    }
+
+    private static ElementSnapshot ResolveScopedInvokeTarget(SnapshotDocument before, string elementRef, long hwnd)
+    {
+        var element = ResolveUniqueTarget(before, elementRef, hwnd, allowExactName: true);
+        if (!element.Enabled || element.Offscreen || !element.Invokable || element.Ref.StartsWith("unaddressable:", StringComparison.Ordinal))
+        {
+            throw new WinAppLlmException(
+                "target_not_invokable",
+                $"Element '{elementRef}' in window {hwnd} must be enabled, onscreen, and expose InvokePattern with an addressable ref. No action was delivered.",
+                "Use find to confirm the element's state and ref.",
+                2);
+        }
+
+        return element;
+    }
+
+    /// <summary>Point input requires a unique visible element whose bounds contain the entire gesture.</summary>
+    private static ElementSnapshot ResolvePointTarget(
+        SnapshotDocument before,
+        string elementRef,
+        long? hwnd,
+        ScreenPoint point,
+        IReadOnlyList<ScreenPoint>? path)
+    {
+        var element = ResolveUniqueTarget(before, elementRef, hwnd);
         var obstacle = !element.Enabled ? "disabled"
             : element.Offscreen ? "offscreen"
             : element.Bounds is not { Length: 4 } ? "without a visible bounding rectangle"
@@ -354,13 +413,16 @@ internal sealed partial class DoService
                 2);
         }
 
-        if (!point.IsInside(element.Bounds!))
+        foreach (var candidate in path ?? [point])
         {
-            throw new WinAppLlmException(
-                "point_out_of_bounds",
-                $"Point {point} is outside element '{elementRef}', whose BoundingRectangle is {DescribeBounds(element.Bounds!)}. No input was sent.",
-                "Read BoundingRectangle for the ref and choose a point inside it.",
-                2);
+            if (!candidate.IsInside(element.Bounds!))
+            {
+                throw new WinAppLlmException(
+                    "point_out_of_bounds",
+                    $"Point {candidate} is outside element '{elementRef}', whose BoundingRectangle is {DescribeBounds(element.Bounds!)}. No input was sent.",
+                    "Read BoundingRectangle for the ref and choose a point inside it.",
+                    2);
+            }
         }
 
         return element;
@@ -411,13 +473,18 @@ internal sealed partial class DoService
     private async Task<DoDelivery> DeliverAsync(
         SessionDocument session,
         ActionPlan plan,
-        long hwnd,
+        DoTarget target,
+        ElementSnapshot? scopedInvoke,
         CancellationToken cancellationToken)
     {
         // A held-key gesture must finish in the child process even if this request is
         // cancelled: WinAppClient otherwise kills the child and skips its key-up cleanup.
         var deliveryToken = plan.Action == "hover-path" ? CancellationToken.None : cancellationToken;
-        var result = await _client.RunAsync(plan.BuildArguments(hwnd), session.OwnerId, deliveryToken).ConfigureAwait(false);
+        var arguments = scopedInvoke is null
+            ? plan.BuildArguments(target.Hwnd)
+            : new[] { "ui", "invoke", scopedInvoke.Ref, "-w", target.Hwnd.ToString(CultureInfo.InvariantCulture),
+                "--type", scopedInvoke.Type, "--action", "invoke", "--json" };
+        var result = await _client.RunAsync(arguments, session.OwnerId, deliveryToken).ConfigureAwait(false);
         if (!result.Succeeded)
         {
             var (code, message) = ReadError(result);
@@ -765,6 +832,15 @@ internal sealed partial class DoService
                     "invalid_action",
                     $"Action '{request.Action}' is not supported.",
                     "Use invoke, set-value, keys, click, click-point, hover-point, or hover-path.",
+                    2);
+            }
+
+            if (request.WindowHwnd is { } hwnd && (hwnd <= 0 || action is not ("invoke" or "click-point" or "hover-point" or "hover-path")))
+            {
+                throw new WinAppLlmException(
+                    "invalid_option",
+                    "--window requires a positive HWND and invoke or a point action.",
+                    null,
                     2);
             }
 

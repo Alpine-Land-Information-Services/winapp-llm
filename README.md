@@ -183,6 +183,18 @@ winapp-llm do click-point <canvas-selector> 640,480 -s $session --right --allow-
 Right clicks use the same target and approval checks as left clicks and require
 the upstream `click --right` option.
 
+If an owned popup and its parent expose the same ref, pass `--window <hwnd>`
+with the popup HWND from `find` or `snap` to a point action. The ref must be
+unique inside that window. For example:
+
+```powershell
+winapp-llm do click-point <popup-ref> 640,480 --window 5151 -s $session --allow-input
+```
+
+For an invokable menu command, `do invoke Save --window 5151 -s $session`
+resolves a unique exact accessible name inside the popup and uses UI
+Automation without focusing the popup. This needs upstream `invoke --action`.
+
 To move the pointer without clicking, use `do hover-point <canvas-selector> 640,480 -s $session --allow-input`. It uses the same target, bounds, foreground, and input-approval checks as `click-point`, and requires upstream `hover --at`. It does not hold a key during pointer movement. Verify the application state after the move.
 
 To hold a letter while moving through multiple points, use `do hover-path <canvas-selector> "100,200 300,200" --hold-key h -s $session --allow-input`. This requires a WinApp build supporting `hover --path` and `--hold-key`. The key is released after the gesture; if release fails, release it manually.

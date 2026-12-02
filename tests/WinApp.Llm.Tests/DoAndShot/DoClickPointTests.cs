@@ -327,6 +327,68 @@ public sealed class DoClickPointTests
     }
 
     [Fact]
+    public async Task ProjectedMenuRef_RequiresExplicitWindowAndClicksOnlyThatWindow()
+    {
+        using var host = new DoTestHost();
+        const string menu = "mnu-popup";
+        var popup = DoTestHost.Element("Menu", "", menu, x: 100, y: 200, width: 100, height: 80);
+        var windowWithProjection = DoTestHost.Element("Window", "Main", "win-main", children: "[" + popup + "]");
+        host.Trees[DoTestHost.MainHwnd] = "[" + windowWithProjection + "]";
+        host.OpenPopup("", "[" + popup + "]");
+        host.Client.On("click", _ => ClickOk(DoTestHost.PopupHwnd));
+        var request = ClickPoint(InsidePoint) with { Ref = menu };
+
+        var exception = await RefusedAsync(host, request);
+        Assert.Equal("ref_ambiguous", exception.Code);
+        Assert.Empty(host.Client.CallsTo("click"));
+
+        var result = await host.Do.RunAsync(
+            host.Session, request with { WindowHwnd = DoTestHost.PopupHwnd }, CancellationToken.None);
+
+        Assert.True(result.Delivered.Ok);
+        Assert.Equal(DoTestHost.PopupHwnd, result.Target.Hwnd);
+        Assert.Equal(
+            ["ui", "click", "--at", InsidePoint, "-w", DoTestHost.PopupHwnd.ToString(), "--json"],
+            Assert.Single(host.Client.CallsTo("click")));
+        var calls = host.Client.Calls;
+        var click = calls.FindIndex(call => call.Count > 1 && call[1] == "click");
+        Assert.Equal("inspect", calls[click - 1][1]);
+        Assert.Equal(DoTestHost.PopupHwnd, ScriptedWinAppClient.HwndOf(calls[click - 1]));
+    }
+
+    [Theory]
+    [InlineData(0, "element_not_found")]
+    [InlineData(2, "ref_ambiguous")]
+    public async Task ExplicitWindow_RequiresExactlyOneMatchThere(int matches, string expectedCode)
+    {
+        using var host = HostWithCanvas();
+        host.OpenPopup("", "[" + string.Join(',', Enumerable.Repeat(CanvasElement(), matches)) + "]");
+
+        var exception = await RefusedAsync(host, ClickPoint(InsidePoint) with { WindowHwnd = DoTestHost.PopupHwnd });
+
+        Assert.Equal(expectedCode, exception.Code);
+        Assert.Contains($"in window {DoTestHost.PopupHwnd}", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(host.Client.CallsTo("click"));
+    }
+
+    [Fact]
+    public async Task PopupClosedDuringRevalidation_DoesNotRetargetTheRemainingProjection()
+    {
+        using var host = HostWithCanvas();
+        host.OpenPopup("", "[" + CanvasElement() + "]");
+        host.Client.On("screenshot", _ =>
+        {
+            host.Windows.RemoveAll(window => window.Hwnd == DoTestHost.PopupHwnd);
+            return ScriptedWinAppClient.Error("test_screenshot_failed", "The popup closed during capture.");
+        });
+
+        var exception = await RefusedAsync(host, ClickPoint(InsidePoint) with { WindowHwnd = DoTestHost.PopupHwnd });
+
+        Assert.Equal("scope_not_found", exception.Code);
+        Assert.Empty(host.Client.CallsTo("click"));
+    }
+
+    [Fact]
     public async Task UpstreamRefusal_IsReportedAsUndelivered_WithTheAfterSnapshot()
     {
         using var host = HostWithCanvas();

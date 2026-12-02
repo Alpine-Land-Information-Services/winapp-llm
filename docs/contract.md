@@ -97,6 +97,15 @@ before snap -> action -> expectation or settle -> after snap -> diff
 Slice 1 actions are `invoke`, `set-value`, `keys`, `click`, `click-point`, `hover-point`, and `hover-path`.
 `click`, `click-point`, `hover-point`, and `hover-path` are T2 and require `--allow-input`; only they and
 `keys` accept that flag.
+For an owned popup that disappears when activated for a click, use
+`do invoke <ref-or-name> --window <hwnd>`. It requires a unique ref or, if
+there is no ref match, a unique exact accessible name in that HWND. The element
+must be visible, enabled, and expose InvokePattern. The wrapper passes the
+snapshot's selector and type to upstream with the explicit `--action invoke`
+option, which requires a supporting WinApp build and disables pattern and
+ancestor fallback. No mouse input is sent. Other forms of `do invoke` retain
+their existing behavior.
+
 `--via post-message|send-input` applies only to `keys`. Each `--expect` option
 carries exactly one clause; repeat it for more. Expectations are:
 
@@ -152,7 +161,11 @@ the after snapshot and diff.
 `do click-point <ref> <x,y>` clicks one point given in physical screen pixels,
 the coordinate space of `BoundingRectangle` and of upstream `ui inspect`. It
 exists for custom-drawn surfaces that UI Automation exposes as one element,
-where `click <ref>` cannot choose a position inside it. It is T2 and requires
+where `click <ref>` cannot choose a position inside it. Use `--window <hwnd>`
+with point actions to resolve the ref only in that window when UI Automation
+projects the same selector into several window trees. The HWND comes from
+`find` or `snap`. A missing or ambiguous ref in the requested window is refused
+without falling back to another window. It is T2 and requires
 `--allow-input`. It sends a left click by default. Pass `--right` to open a
 context menu or perform another right-click action. The installed upstream must
 also advertise `click --right`. An unsupported right click is refused before
@@ -172,9 +185,10 @@ this order:
    upstream call.
 3. `ui --cli-schema` must list `--at` under `click`, else
    `upstream_unsupported` before the first snapshot.
-4. In the before snapshot the ref must identify exactly one element
-   (`element_not_found`, `ref_ambiguous`) that is enabled, onscreen, and has a
-   bounding rectangle (`target_not_clickable`) containing the point
+4. In the before snapshot the ref must identify exactly one element across the
+   session, or within the requested `--window` (`element_not_found`,
+   `ref_ambiguous`). The element must be enabled and onscreen, with a bounding
+   rectangle (`target_not_clickable`) containing the point
    (`point_out_of_bounds`). The left and top edges are inside; the right and
    bottom edges are outside.
 5. Immediately before delivery the pinned target is revalidated and the target window
@@ -187,7 +201,7 @@ onward leave the before snapshot in the session.
 
 The result adds `point: {x, y, targetBounds}`, where `targetBounds` is the
 `[x, y, width, height]` the point was validated against. The session log event
-records `point` as `"x,y"`.
+records `point` as `"x,y"` and `hwnd` as the resolved target window.
 
 These checks bound the risk; they do not remove it. The caller derives the
 point from an earlier view, so a window that moved before the before snapshot

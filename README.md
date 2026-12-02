@@ -141,6 +141,17 @@ effects: UIA ValuePattern may not raise the same KeyDown/TextChanged path as a
 user. For search, filtering, or validation scenarios, also expect the resulting
 UI state and use `keys` when actual text-input events are required.
 
+Use an explicit Windows virtual-key code for application shortcuts that
+listen for key-down or key-up events. A bare letter is parsed as text and may
+be sent as a Unicode character, depending on the keyboard layout. With the
+user's approval for real input, send C with:
+
+```powershell
+winapp-llm do keys 'vk=0x43' --via send-input -s $session --allow-input
+```
+
+Use `vk=0x59` for Y. Verify the shortcut's effect in the application.
+
 Click a chosen point inside a custom-drawn surface, such as a map or drawing
 canvas that UI Automation exposes as a single pane:
 
@@ -161,6 +172,32 @@ the resulting application state: bounds cannot prove which control received the
 click, and a window that moved after you read the rectangle shifts where the
 point lands. The result's `point.targetBounds` reports the rectangle the point
 was checked against.
+
+Pass `--right` to open a context menu at the chosen point:
+
+```powershell
+winapp-llm do click-point <canvas-selector> 640,480 -s $session --right --allow-input `
+    --expect 'appears:Context menu'
+```
+
+Right clicks use the same target and approval checks as left clicks and require
+the upstream `click --right` option.
+
+If an owned popup and its parent expose the same ref, pass `--window <hwnd>`
+with the popup HWND from `find` or `snap` to a point action. The ref must be
+unique inside that window. For example:
+
+```powershell
+winapp-llm do click-point <popup-ref> 640,480 --window 5151 -s $session --allow-input
+```
+
+For an invokable menu command, `do invoke Save --window 5151 -s $session`
+resolves a unique exact accessible name inside the popup and uses UI
+Automation without focusing the popup. This needs upstream `invoke --action`.
+
+To move the pointer without clicking, use `do hover-point <canvas-selector> 640,480 -s $session --allow-input`. It uses the same target, bounds, foreground, and input-approval checks as `click-point`, and requires upstream `hover --at`. It does not hold a key during pointer movement. Verify the application state after the move.
+
+To hold a letter while moving through multiple points, use `do hover-path <canvas-selector> "100,200 300,200" --hold-key h -s $session --allow-input`. This requires a WinApp build supporting `hover --path` and `--hold-key`. The key is released after the gesture; if release fails, release it manually.
 
 `click-point` requires Microsoft `winapp` 0.8.0 or newer and reports
 `upstream_unsupported` on older versions; upgrade with

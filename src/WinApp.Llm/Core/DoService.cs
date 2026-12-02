@@ -14,7 +14,10 @@ internal sealed record DoRequest(
     int TimeoutMs = 5000,
     bool AllowInput = false,
     string Via = "post-message",
-    int MaxDiffRows = 20);
+    int MaxDiffRows = 20,
+    string? HeldKey = null,
+    bool RightClick = false,
+    long? WindowHwnd = null);
 
 internal sealed class DoResult
 {
@@ -50,7 +53,7 @@ internal sealed class DoResult
 
 internal sealed record DoTarget(string Ref, string? Type, string? Name, long Hwnd);
 
-/// <summary>A delivered <c>click-point</c>: the screen point and the target bounds it was validated against.</summary>
+/// <summary>A delivered point action: the screen point and the target bounds it was validated against.</summary>
 internal sealed record DoPoint(int X, int Y, IReadOnlyList<double> TargetBounds);
 
 /// <summary>A point in physical screen pixels, written <c>x,y</c> as upstream <c>ui click --at</c> expects.</summary>
@@ -132,7 +135,7 @@ internal sealed partial class DoService
 
     private const int ProbeTimeoutMs = 200;
     private const int MaxSettleMs = 1500;
-    private static readonly string[] SupportedActions = ["invoke", "set-value", "keys", "click", "click-point"];
+    private static readonly string[] SupportedActions = ["invoke", "set-value", "keys", "click", "click-point", "hover-point", "hover-path"];
 
     private readonly IWinAppClient _client;
     private readonly SessionStore _store;
@@ -165,15 +168,25 @@ internal sealed partial class DoService
 
         if (plan.Point is not null)
         {
-            await EnsureClickAtSupportedAsync(cancellationToken).ConfigureAwait(false);
+            await EnsurePointAtSupportedAsync(
+                plan.Action is "hover-point" or "hover-path" ? "hover" : "click",
+                plan.Action == "hover-path",
+                plan.RightClick,
+                cancellationToken).ConfigureAwait(false);
         }
 
         var warnings = new List<string>();
         var before = await _snapshots.TakeAsync(session, scope: null, persist: true, cancellationToken).ConfigureAwait(false);
-        var pointTarget = plan.Point is { } point ? ResolvePointTarget(before, plan.Ref!, point) : null;
-        var target = pointTarget is null
+        var pointTarget = plan.Point is { } point
+            ? ResolvePointTarget(before, plan.Ref!, request.WindowHwnd, point, plan.Path)
+            : null;
+        var scopedInvoke = plan.Action == "invoke" && request.WindowHwnd is { } window
+            ? ResolveScopedInvokeTarget(before, plan.Ref!, window)
+            : null;
+        var targetElement = pointTarget ?? scopedInvoke;
+        var target = targetElement is null
             ? ResolveTarget(session, before, plan)
-            : new DoTarget(pointTarget.Ref, pointTarget.Type, pointTarget.Name, pointTarget.Hwnd);
+            : new DoTarget(targetElement.Ref, targetElement.Type, targetElement.Name, targetElement.Hwnd);
         var beforeShot = await CaptureEvidenceAsync(session, before.Number, warnings, cancellationToken).ConfigureAwait(false);
         if (pointTarget is not null)
         {
@@ -181,7 +194,27 @@ internal sealed partial class DoService
             await EnsurePointTargetUnchangedAsync(session, pointTarget, cancellationToken).ConfigureAwait(false);
         }
 
-        var delivered = await DeliverAsync(session, plan, target.Hwnd, cancellationToken).ConfigureAwait(false);
+        if (scopedInvoke is not null)
+        {
+            var current = await _snapshots.TakeAsync(
+                session, new SnapshotScope(scopedInvoke.Hwnd), persist: false, cancellationToken).ConfigureAwait(false);
+            var candidate = ResolveScopedInvokeTarget(current, plan.Ref!, scopedInvoke.Hwnd);
+            if (candidate.Name != scopedInvoke.Name || candidate.Type != scopedInvoke.Type
+                || candidate.ClassName != scopedInvoke.ClassName
+                || !candidate.AncestorPath.SequenceEqual(scopedInvoke.AncestorPath))
+            {
+                throw new WinAppLlmException(
+                    "target_changed",
+                    $"Element '{plan.Ref}' changed identity in window {scopedInvoke.Hwnd}. No action was delivered.",
+                    "Run find in the requested window and verify the target again.",
+                    2);
+            }
+
+            scopedInvoke = candidate;
+            target = target with { Ref = candidate.Ref };
+        }
+
+        var delivered = await DeliverAsync(session, plan, target, scopedInvoke, cancellationToken).ConfigureAwait(false);
 
         var waitedMs = 0;
         DoSettleResult? settle = null;
@@ -231,7 +264,10 @@ internal sealed partial class DoService
                 action = plan.Action,
                 tier = result.Tier,
                 @ref = target.Ref,
+                hwnd = target.Hwnd,
                 point = plan.Point?.ToString(),
+                path = plan.Path is null ? null : string.Join(" ", plan.Path),
+                heldKey = plan.HeldKey,
                 before = before.Number,
                 after = after.Number,
                 deliveredOk = delivered.Ok,
@@ -269,8 +305,8 @@ internal sealed partial class DoService
             : new DoTarget(focused.Ref, focused.Type, focused.Name, focused.Hwnd);
     }
 
-    /// <summary>Point clicks need upstream <c>ui click --at</c>; older winapp builds are refused before any snapshot.</summary>
-    private async Task EnsureClickAtSupportedAsync(CancellationToken cancellationToken)
+    /// <summary>Point actions require the corresponding upstream coordinate operation.</summary>
+    private async Task EnsurePointAtSupportedAsync(string verb, bool path, bool rightClick, CancellationToken cancellationToken)
     {
         var result = await _client.RunAsync(["ui", "--cli-schema"], ownerId: null, cancellationToken).ConfigureAwait(false);
         if (result.Succeeded && TryParse(result.StandardOutput, out var document))
@@ -280,11 +316,12 @@ internal sealed partial class DoService
                 if (document.RootElement.ValueKind == JsonValueKind.Object
                     && document.RootElement.TryGetProperty("subcommands", out var subcommands)
                     && subcommands.ValueKind == JsonValueKind.Object
-                    && subcommands.TryGetProperty("click", out var click)
+                    && subcommands.TryGetProperty(verb, out var click)
                     && click.ValueKind == JsonValueKind.Object
                     && click.TryGetProperty("options", out var options)
                     && options.ValueKind == JsonValueKind.Object
-                    && options.TryGetProperty("--at", out _))
+                    && (path ? options.TryGetProperty("--path", out _) && options.TryGetProperty("--hold-key", out _) : options.TryGetProperty("--at", out _))
+                    && (!rightClick || options.TryGetProperty("--right", out _)))
                 {
                     return;
                 }
@@ -293,40 +330,76 @@ internal sealed partial class DoService
 
         throw new WinAppLlmException(
             "upstream_unsupported",
-            "The installed winapp has no 'ui click --at' option, which click-point requires (added in winapp 0.8.0). No input was sent.",
-            "Upgrade Microsoft.WinAppCli to 0.8.0 or newer, then run winapp-llm doctor.",
+            $"The installed winapp does not support the requested {verb} coordinate operation{(rightClick ? " with --right" : "")}. No input was sent.",
+            path ? "Install a winapp build that supports hover --path and --hold-key, then run winapp-llm doctor."
+                : rightClick ? "Install a winapp build that supports click --at and --right, then run winapp-llm doctor."
+                : "Upgrade Microsoft.WinAppCli to 0.8.0 or newer, then run winapp-llm doctor.",
             2);
     }
 
-    /// <summary>
-    /// A point click bypasses upstream element targeting, so the ref must identify exactly one visible, enabled
-    /// element of the before snapshot whose screen bounds contain the point. Anything else is refused, never guessed.
-    /// </summary>
-    private static ElementSnapshot ResolvePointTarget(SnapshotDocument before, string elementRef, ScreenPoint point)
+    private static ElementSnapshot ResolveUniqueTarget(
+        SnapshotDocument before, string elementRef, long? hwnd, bool allowExactName = false)
     {
-        var matches = before.Elements
+        var elements = before.Elements.Where(element => hwnd is null || element.Hwnd == hwnd);
+        var matches = elements
             .Where(element => string.Equals(element.Ref, elementRef, StringComparison.OrdinalIgnoreCase))
             .Take(2)
-            .ToList();
-        if (matches.Count == 0)
+            .ToArray();
+        if (matches.Length == 0 && allowExactName)
+        {
+            matches = elements
+                .Where(element => string.Equals(element.Name, elementRef, StringComparison.OrdinalIgnoreCase))
+                .Take(2)
+                .ToArray();
+        }
+
+        var scope = hwnd is { } window ? $" in window {window}" : "";
+        if (matches.Length == 0)
         {
             throw new WinAppLlmException(
                 "element_not_found",
-                $"Element '{elementRef}' is absent from snapshot {before.Number}. No input was sent.",
-                "Run find for a current ref, then retry.",
+                $"Element '{elementRef}' is absent from snapshot {before.Number}{scope}. No input was sent.",
+                "Run find for the current ref and HWND, then retry.",
                 2);
         }
 
-        if (matches.Count > 1)
+        if (matches.Length > 1)
         {
             throw new WinAppLlmException(
                 "ref_ambiguous",
-                $"Ref '{elementRef}' identifies more than one element in snapshot {before.Number}. No input was sent.",
-                "Run a narrower find and use a ref that identifies one element.",
+                $"Ref '{elementRef}' identifies more than one element in snapshot {before.Number}{scope}. No input was sent.",
+                hwnd is null ? "Use --window with the intended HWND from find, or use a unique ref."
+                    : "Use a ref that identifies exactly one element in the requested window.",
                 2);
         }
 
-        var element = matches[0];
+        return matches[0];
+    }
+
+    private static ElementSnapshot ResolveScopedInvokeTarget(SnapshotDocument before, string elementRef, long hwnd)
+    {
+        var element = ResolveUniqueTarget(before, elementRef, hwnd, allowExactName: true);
+        if (!element.Enabled || element.Offscreen || !element.Invokable || element.Ref.StartsWith("unaddressable:", StringComparison.Ordinal))
+        {
+            throw new WinAppLlmException(
+                "target_not_invokable",
+                $"Element '{elementRef}' in window {hwnd} must be enabled, onscreen, and expose InvokePattern with an addressable ref. No action was delivered.",
+                "Use find to confirm the element's state and ref.",
+                2);
+        }
+
+        return element;
+    }
+
+    /// <summary>Point input requires a unique visible element whose bounds contain the entire gesture.</summary>
+    private static ElementSnapshot ResolvePointTarget(
+        SnapshotDocument before,
+        string elementRef,
+        long? hwnd,
+        ScreenPoint point,
+        IReadOnlyList<ScreenPoint>? path)
+    {
+        var element = ResolveUniqueTarget(before, elementRef, hwnd);
         var obstacle = !element.Enabled ? "disabled"
             : element.Offscreen ? "offscreen"
             : element.Bounds is not { Length: 4 } ? "without a visible bounding rectangle"
@@ -340,20 +413,23 @@ internal sealed partial class DoService
                 2);
         }
 
-        if (!point.IsInside(element.Bounds!))
+        foreach (var candidate in path ?? [point])
         {
-            throw new WinAppLlmException(
-                "point_out_of_bounds",
-                $"Point {point} is outside element '{elementRef}', whose BoundingRectangle is {DescribeBounds(element.Bounds!)}. No input was sent.",
-                "Read BoundingRectangle for the ref and choose a point inside it.",
-                2);
+            if (!candidate.IsInside(element.Bounds!))
+            {
+                throw new WinAppLlmException(
+                    "point_out_of_bounds",
+                    $"Point {candidate} is outside element '{elementRef}', whose BoundingRectangle is {DescribeBounds(element.Bounds!)}. No input was sent.",
+                    "Read BoundingRectangle for the ref and choose a point inside it.",
+                    2);
+            }
         }
 
         return element;
     }
 
     /// <summary>
-    /// Re-reads only the target element immediately before delivery. A screen point is meaningless once the window
+    /// Re-inspects the target window immediately before delivery. A screen point is meaningless once the window
     /// or layout has shifted, so any change of identity, geometry, or availability since the before snapshot is refused.
     /// This narrows the movement race to the upstream call itself; it cannot remove it.
     /// </summary>
@@ -362,15 +438,23 @@ internal sealed partial class DoService
         ElementSnapshot expected,
         CancellationToken cancellationToken)
     {
-        await _snapshots.RevalidateAsync(session, cancellationToken).ConfigureAwait(false);
-        var result = await _client.RunAsync(
-            ["ui", "inspect", expected.Ref, "-w", expected.Hwnd.ToString(CultureInfo.InvariantCulture), "--depth", "0", "--json"],
-            session.OwnerId,
-            cancellationToken).ConfigureAwait(false);
-
-        var change = result.Succeeded
-            ? DescribePointTargetChange(result.StandardOutput, expected)
-            : $"no longer resolves ({ReadError(result).Message})";
+        var current = await _snapshots.TakeAsync(
+            session, new SnapshotScope(expected.Hwnd), persist: false, cancellationToken).ConfigureAwait(false);
+        var matches = current.Elements
+            .Where(element => string.Equals(element.Ref, expected.Ref, StringComparison.OrdinalIgnoreCase))
+            .Take(2).ToArray();
+        string? change = matches.Length switch
+        {
+            0 => "no longer resolves",
+            > 1 => "now identifies more than one element",
+            _ when matches[0].StructuralKey != expected.StructuralKey || matches[0].ClassName != expected.ClassName => "changed identity",
+            _ when !matches[0].Enabled => "became disabled",
+            _ when matches[0].Offscreen => "went offscreen",
+            _ when matches[0].Bounds is not { Length: 4 } => "lost its bounding rectangle",
+            _ when !matches[0].Bounds!.SequenceEqual(expected.Bounds!) =>
+                $"moved or resized (BoundingRectangle {DescribeBounds(expected.Bounds!)} -> {DescribeBounds(matches[0].Bounds!)})",
+            _ => null,
+        };
         if (change is null)
         {
             return;
@@ -383,85 +467,24 @@ internal sealed partial class DoService
             2);
     }
 
-    /// <summary>Returns what changed about the point target since the before snapshot, or null when nothing did.</summary>
-    private static string? DescribePointTargetChange(string inspectJson, ElementSnapshot expected)
-    {
-        if (!TryParse(inspectJson, out var document))
-        {
-            return "could not be re-read";
-        }
-
-        using (document)
-        {
-            var current = new List<JsonElement>();
-            if (document.RootElement.ValueKind == JsonValueKind.Object
-                && document.RootElement.TryGetProperty("windows", out var windows)
-                && windows.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var window in windows.EnumerateArray())
-                {
-                    if (window.TryGetProperty("elements", out var roots) && roots.ValueKind == JsonValueKind.Array)
-                    {
-                        CollectBySelector(roots, expected.Ref, current);
-                    }
-                }
-            }
-
-            if (current.Count != 1)
-            {
-                return current.Count == 0 ? "no longer resolves" : "now identifies more than one element";
-            }
-
-            var element = current[0];
-            if (!WinAppJson.GetBoolean(element, "isEnabled"))
-            {
-                return "became disabled";
-            }
-
-            if (WinAppJson.GetBoolean(element, "isOffscreen"))
-            {
-                return "went offscreen";
-            }
-
-            double[] bounds =
-            [
-                WinAppJson.GetDouble(element, "x"),
-                WinAppJson.GetDouble(element, "y"),
-                WinAppJson.GetDouble(element, "width"),
-                WinAppJson.GetDouble(element, "height"),
-            ];
-            return bounds.SequenceEqual(expected.Bounds!)
-                ? null
-                : $"moved or resized (BoundingRectangle {DescribeBounds(expected.Bounds!)} -> {DescribeBounds(bounds)})";
-        }
-    }
-
-    private static void CollectBySelector(JsonElement elements, string selector, ICollection<JsonElement> matches)
-    {
-        foreach (var element in elements.EnumerateArray())
-        {
-            if (string.Equals(WinAppJson.GetString(element, "selector"), selector, StringComparison.OrdinalIgnoreCase))
-            {
-                matches.Add(element);
-            }
-
-            if (element.TryGetProperty("children", out var children) && children.ValueKind == JsonValueKind.Array)
-            {
-                CollectBySelector(children, selector, matches);
-            }
-        }
-    }
-
     private static string DescribeBounds(IReadOnlyList<double> bounds) =>
         string.Join(',', bounds.Select(value => value.ToString("R", CultureInfo.InvariantCulture)));
 
     private async Task<DoDelivery> DeliverAsync(
         SessionDocument session,
         ActionPlan plan,
-        long hwnd,
+        DoTarget target,
+        ElementSnapshot? scopedInvoke,
         CancellationToken cancellationToken)
     {
-        var result = await _client.RunAsync(plan.BuildArguments(hwnd), session.OwnerId, cancellationToken).ConfigureAwait(false);
+        // A held-key gesture must finish in the child process even if this request is
+        // cancelled: WinAppClient otherwise kills the child and skips its key-up cleanup.
+        var deliveryToken = plan.Action == "hover-path" ? CancellationToken.None : cancellationToken;
+        var arguments = scopedInvoke is null
+            ? plan.BuildArguments(target.Hwnd)
+            : new[] { "ui", "invoke", scopedInvoke.Ref, "-w", target.Hwnd.ToString(CultureInfo.InvariantCulture),
+                "--type", scopedInvoke.Type, "--action", "invoke", "--json" };
+        var result = await _client.RunAsync(arguments, session.OwnerId, deliveryToken).ConfigureAwait(false);
         if (!result.Succeeded)
         {
             var (code, message) = ReadError(result);
@@ -688,10 +711,38 @@ internal sealed partial class DoService
             return null;
         }
 
-        var hwnds = diff.Windows.Added.Select(window => window.Hwnd).ToHashSet();
-        var texts = diff.Windows.Added.Select(window => window.Title)
-            .Concat(after.Elements.Where(element => hwnds.Contains(element.Hwnd)).Select(element => element.Name ?? ""));
-        return texts.Any(text => DestructiveLanguage().IsMatch(text)) ? "confirmation_dialog" : null;
+        var elementsByWindow = after.Elements.ToLookup(element => element.Hwnd);
+        foreach (var window in diff.Windows.Added)
+        {
+            if (DestructiveLanguage().IsMatch(window.Title))
+            {
+                return "confirmation_dialog";
+            }
+
+            var elements = elementsByWindow[window.Hwnd];
+            var commandMenu = string.IsNullOrWhiteSpace(window.Title)
+                && elements.Any(element => element is { Type: "Menu", AncestorPath.Length: 0 })
+                && elements.All(element => element.Type is "Menu" or "MenuItem" or "Separator");
+            if (!commandMenu && elements.Any(HasDestructiveLabel))
+            {
+                return "confirmation_dialog";
+            }
+        }
+
+        return null;
+    }
+
+    private static bool HasDestructiveLabel(ElementSnapshot element)
+    {
+        if (element.Name is not { } name || !DestructiveLanguage().IsMatch(name))
+        {
+            return false;
+        }
+
+        // Some editors expose their internal button descriptors as qualified type names.
+        return !(element.Type == "DataItem"
+            && element.AncestorPath.Any(ancestor => ancestor.StartsWith("Edit:", StringComparison.Ordinal))
+            && QualifiedTypeName().IsMatch(name));
     }
 
     private static DoDiffDigest Digest(SnapshotDiff diff, int maxRows)
@@ -766,8 +817,11 @@ internal sealed partial class DoService
     [GeneratedRegex("delete|remove|overwrite|replace|permanently|discard", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DestructiveLanguage();
 
+    [GeneratedRegex(@"^(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.CultureInvariant)]
+    private static partial Regex QualifiedTypeName();
+
     /// <summary>Validated action, its safety tier, and the upstream argument shape.</summary>
-    private sealed record ActionPlan(string Action, string? Ref, string? Value, string Via, int Tier, ScreenPoint? Point)
+    private sealed record ActionPlan(string Action, string? Ref, string? Value, string Via, int Tier, ScreenPoint? Point, IReadOnlyList<ScreenPoint>? Path, string? HeldKey, bool RightClick)
     {
         public static ActionPlan Create(DoRequest request)
         {
@@ -777,27 +831,42 @@ internal sealed partial class DoService
                 throw new WinAppLlmException(
                     "invalid_action",
                     $"Action '{request.Action}' is not supported.",
-                    "Use invoke, set-value, keys, click, or click-point.",
+                    "Use invoke, set-value, keys, click, click-point, hover-point, or hover-path.",
                     2);
             }
 
-            if (action is "invoke" or "set-value" or "click" or "click-point" && string.IsNullOrWhiteSpace(request.Ref))
+            if (request.WindowHwnd is { } hwnd && (hwnd <= 0 || action is not ("invoke" or "click-point" or "hover-point" or "hover-path")))
+            {
+                throw new WinAppLlmException(
+                    "invalid_option",
+                    "--window requires a positive HWND and invoke or a point action.",
+                    null,
+                    2);
+            }
+
+            if (request.RightClick && action != "click-point")
+            {
+                throw new WinAppLlmException("invalid_option", "--right applies only to click-point.", null, 2);
+            }
+
+            if (action is "invoke" or "set-value" or "click" or "click-point" or "hover-point" or "hover-path" && string.IsNullOrWhiteSpace(request.Ref))
             {
                 throw Missing(action, "a target ref");
             }
 
-            if (action is "set-value" or "keys" or "click-point" && request.Value is null)
+            if (action is "set-value" or "keys" or "click-point" or "hover-point" or "hover-path" && request.Value is null)
             {
                 throw Missing(action, action switch
                 {
                     "keys" => "the keys to send",
-                    "click-point" => "a screen point",
+                    "click-point" or "hover-point" => "a screen point",
+                    "hover-path" => "a path",
                     _ => "a value",
                 });
             }
 
             ScreenPoint? point = null;
-            if (action == "click-point")
+            if (action is "click-point" or "hover-point")
             {
                 if (!ScreenPoint.TryParse(request.Value, out var parsed))
                 {
@@ -811,6 +880,23 @@ internal sealed partial class DoService
                 point = parsed;
             }
 
+            List<ScreenPoint>? path = null;
+            if (action == "hover-path")
+            {
+                var tokens = request.Value!.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (tokens.Length is < 1 or > 32 || request.HeldKey is not { Length: 1 }
+                    || !char.IsAsciiLetter(request.HeldKey[0]))
+                    throw new WinAppLlmException("invalid_path", "Pass 1 to 32 points and a single letter with --hold-key.", null, 2);
+                path = [];
+                foreach (var token in tokens)
+                {
+                    if (!ScreenPoint.TryParse(token, out var parsed))
+                        throw new WinAppLlmException("invalid_path", "Every path point must be integer screen coordinates x,y.", null, 2);
+                    path.Add(parsed);
+                }
+                point = path[0];
+            }
+
             if (request.TimeoutMs <= 0)
             {
                 throw new WinAppLlmException("invalid_timeout", "Timeout must be a positive number of milliseconds.", null, 2);
@@ -822,8 +908,8 @@ internal sealed partial class DoService
                 throw new WinAppLlmException("invalid_via", $"Transport '{request.Via}' is not supported.", "Use post-message or send-input.", 2);
             }
 
-            var tier = action is "click" or "click-point" || (action == "keys" && via == "send-input") ? 2 : 1;
-            return new ActionPlan(action, string.IsNullOrWhiteSpace(request.Ref) ? null : request.Ref.Trim(), request.Value, via, tier, point);
+            var tier = action is "click" or "click-point" or "hover-point" or "hover-path" || (action == "keys" && via == "send-input") ? 2 : 1;
+            return new ActionPlan(action, string.IsNullOrWhiteSpace(request.Ref) ? null : request.Ref.Trim(), request.Value, via, tier, point, path, request.HeldKey, request.RightClick);
         }
 
         public IReadOnlyList<string> BuildArguments(long hwnd)
@@ -839,7 +925,13 @@ internal sealed partial class DoService
                     return ["ui", "click", Ref!, "-w", window, "--json"];
                 case "click-point":
                     // Upstream rejects a selector together with --at; the ref only scoped the checks above.
-                    return ["ui", "click", "--at", Point!.Value.ToString(), "-w", window, "--json"];
+                    return RightClick
+                        ? ["ui", "click", "--at", Point!.Value.ToString(), "--right", "-w", window, "--json"]
+                        : ["ui", "click", "--at", Point!.Value.ToString(), "-w", window, "--json"];
+                case "hover-point":
+                    return ["ui", "hover", "--at", Point!.Value.ToString(), "-w", window, "--json"];
+                case "hover-path":
+                    return ["ui", "hover", "--path", string.Join(" ", Path!), "--hold-key", HeldKey!, "-w", window, "--json"];
                 default:
                     var arguments = new List<string> { "ui", "send-keys", Value!, "-w", window };
                     if (Ref is not null)
@@ -862,7 +954,9 @@ internal sealed partial class DoService
             "invoke" => $"uia:{pattern ?? "invoke"}",
             "set-value" => "uia:set-value",
             "click" => "mouse:click",
-            "click-point" => "mouse:click-point",
+            "click-point" => RightClick ? "mouse:click-point:right" : "mouse:click-point",
+            "hover-point" => "mouse:hover-point",
+            "hover-path" => "mouse:hover-path",
             _ => $"keys:{Via}",
         };
 

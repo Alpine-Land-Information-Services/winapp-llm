@@ -279,6 +279,8 @@ internal static class CliApplication
         command.Subcommands.Add(BuildDoAction(runtime, "keys", "Send keys to the focused or selected element.", requiresRef: false, valueName: "keys"));
         command.Subcommands.Add(BuildDoAction(runtime, "click", "Click one element with real mouse input.", requiresRef: true, valueName: null));
         command.Subcommands.Add(BuildDoAction(runtime, "click-point", "Click one screen point inside an element with real mouse input, e.g. on a custom-drawn canvas.", requiresRef: true, valueName: "point"));
+        command.Subcommands.Add(BuildDoAction(runtime, "hover-point", "Move the pointer to a screen point inside an element.", requiresRef: true, valueName: "point"));
+        command.Subcommands.Add(BuildDoAction(runtime, "hover-path", "Move across points while holding a key.", requiresRef: true, valueName: "path"));
         return command;
     }
 
@@ -293,7 +295,12 @@ internal static class CliApplication
         Argument<string>? elementRef = null;
         if (requiresRef)
         {
-            elementRef = new Argument<string>("ref") { Description = "Selector returned by find or diff." };
+            elementRef = new Argument<string>("ref")
+            {
+                Description = action == "invoke"
+                    ? "Selector returned by find or diff, or an exact visible name with --window."
+                    : "Selector returned by find or diff.",
+            };
             command.Arguments.Add(elementRef);
         }
 
@@ -305,13 +312,25 @@ internal static class CliApplication
                 Description = action switch
                 {
                     "keys" => "Keys or text to send.",
-                    "click-point" => "Screen point x,y in physical pixels (as in BoundingRectangle); must lie inside the ref's bounds.",
+                    "click-point" or "hover-point" => "Screen point x,y in physical pixels (as in BoundingRectangle); must lie inside the ref's bounds.",
                     _ => "Value to set.",
                 },
             };
             command.Arguments.Add(value);
         }
 
+        var heldKey = new Option<string?>("--hold-key") { Description = "Letter held while moving across the path." };
+        if (action == "hover-path") command.Options.Add(heldKey);
+        var rightClick = new Option<bool>("--right") { Description = "Send a right click at the validated point." };
+        if (action == "click-point") command.Options.Add(rightClick);
+        var supportsWindow = action is "invoke" or "click-point" or "hover-point" or "hover-path";
+        var window = new Option<long?>("--window") { Description = "Resolve the ref only in this HWND from find or snap." };
+        if (supportsWindow) command.Options.Add(window);
+        var container = new Option<string?>("--in")
+        {
+            Description = "With --window, find the exact command name inside this container ref.",
+        };
+        if (action == "invoke") command.Options.Add(container);
         var target = new Option<string?>("--target") { Description = "Element ref that receives keys; defaults to the focused element." };
         var sessionOption = SessionOption();
         var expect = new Option<string[]>("--expect")
@@ -331,7 +350,7 @@ internal static class CliApplication
         command.Options.Add(sessionOption);
         command.Options.Add(expect);
         command.Options.Add(timeout);
-        var realInput = action is "click" or "click-point" or "keys";
+        var realInput = action is "click" or "click-point" or "hover-point" or "hover-path" or "keys";
         if (realInput)
         {
             command.Options.Add(allowInput);
@@ -353,7 +372,11 @@ internal static class CliApplication
                     parseResult.GetValue(timeout),
                     realInput && parseResult.GetValue(allowInput),
                     action == "keys" ? parseResult.GetValue(via) ?? "post-message" : "post-message",
-                    parseResult.GetValue(max)),
+                    parseResult.GetValue(max),
+                    action == "hover-path" ? parseResult.GetValue(heldKey) : null,
+                    action == "click-point" && parseResult.GetValue(rightClick),
+                    supportsWindow ? parseResult.GetValue(window) : null,
+                    action == "invoke" ? parseResult.GetValue(container) : null),
                 cancellationToken).ConfigureAwait(false);
         });
         return command;

@@ -9,6 +9,7 @@ internal sealed class ScriptedWinAppClient : IWinAppClient
     private readonly List<(Func<IReadOnlyList<string>, bool> Match, Func<IReadOnlyList<string>, WinAppResult> Respond)> _rules = [];
 
     public List<IReadOnlyList<string>> Calls { get; } = [];
+    public List<(string Verb, CancellationToken Token)> Tokens { get; } = [];
 
     public IEnumerable<IReadOnlyList<string>> CallsTo(string verb) => Calls.Where(call => call.Count > 1 && call[1] == verb);
 
@@ -24,6 +25,7 @@ internal sealed class ScriptedWinAppClient : IWinAppClient
     public Task<WinAppResult> RunAsync(IReadOnlyList<string> arguments, string? ownerId, CancellationToken cancellationToken)
     {
         Calls.Add(arguments);
+        Tokens.Add((arguments.Count > 1 ? arguments[1] : "", cancellationToken));
         foreach (var (match, respond) in _rules)
         {
             if (match(arguments))

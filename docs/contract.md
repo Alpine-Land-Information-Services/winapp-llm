@@ -106,6 +106,16 @@ option, which requires a supporting WinApp build and disables pattern and
 ancestor fallback. No mouse input is sent. Other forms of `do invoke` retain
 their existing behavior.
 
+Add `--in <container-ref>` to a window-scoped invocation to look up a command
+by its exact accessible name inside that container. The container must have a
+unique AutomationId in the requested window. The wrapper checks the container
+and command again before delivery. If the command's ancestor labels change, the
+control-type path and bounds must still match. The wrapper searches within the
+container for the current runtime-ID selector and sends that selector to the
+strict upstream invocation with the same root. An ambiguous or stale command
+fails before dispatch. This form requires upstream support for `search --root`
+and `invoke --root --action`.
+
 `--via post-message|send-input` applies only to `keys`. Each `--expect` option
 carries exactly one clause; repeat it for more. Expectations are:
 

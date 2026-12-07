@@ -17,7 +17,8 @@ internal sealed record DoRequest(
     int MaxDiffRows = 20,
     string? HeldKey = null,
     bool RightClick = false,
-    long? WindowHwnd = null);
+    long? WindowHwnd = null,
+    string? InRef = null);
 
 internal sealed class DoResult
 {
@@ -180,8 +181,11 @@ internal sealed partial class DoService
         var pointTarget = plan.Point is { } point
             ? ResolvePointTarget(before, plan.Ref!, request.WindowHwnd, point, plan.Path)
             : null;
+        var container = request.InRef is { } containerRef
+            ? ResolveInvokeContainer(before, containerRef, request.WindowHwnd!.Value)
+            : null;
         var scopedInvoke = plan.Action == "invoke" && request.WindowHwnd is { } window
-            ? ResolveScopedInvokeTarget(before, plan.Ref!, window)
+            ? ResolveScopedInvokeTarget(before, plan.Ref!, window, container)
             : null;
         var targetElement = pointTarget ?? scopedInvoke;
         var target = targetElement is null
@@ -198,10 +202,20 @@ internal sealed partial class DoService
         {
             var current = await _snapshots.TakeAsync(
                 session, new SnapshotScope(scopedInvoke.Hwnd), persist: false, cancellationToken).ConfigureAwait(false);
-            var candidate = ResolveScopedInvokeTarget(current, plan.Ref!, scopedInvoke.Hwnd);
+            var currentContainer = container is null
+                ? null
+                : ResolveInvokeContainer(current, request.InRef!, scopedInvoke.Hwnd);
+            if (container is not null && (currentContainer!.StructuralKey != container.StructuralKey
+                || currentContainer.ClassName != container.ClassName))
+            {
+                throw new WinAppLlmException("target_changed",
+                    $"Container '{request.InRef}' changed identity. No action was delivered.", "Run find again.", 2);
+            }
+
+            var candidate = ResolveScopedInvokeTarget(current, plan.Ref!, scopedInvoke.Hwnd, currentContainer);
             if (candidate.Name != scopedInvoke.Name || candidate.Type != scopedInvoke.Type
                 || candidate.ClassName != scopedInvoke.ClassName
-                || !candidate.AncestorPath.SequenceEqual(scopedInvoke.AncestorPath))
+                || !HasSameInvokeLocation(scopedInvoke, candidate, container is not null))
             {
                 throw new WinAppLlmException(
                     "target_changed",
@@ -210,11 +224,13 @@ internal sealed partial class DoService
                     2);
             }
 
-            scopedInvoke = candidate;
-            target = target with { Ref = candidate.Ref };
+            scopedInvoke = container is null
+                ? candidate
+                : await ResolveInvokeSelectorAsync(session, candidate, container.AutomationId!, cancellationToken).ConfigureAwait(false);
+            target = target with { Ref = scopedInvoke.Ref };
         }
 
-        var delivered = await DeliverAsync(session, plan, target, scopedInvoke, cancellationToken).ConfigureAwait(false);
+        var delivered = await DeliverAsync(session, plan, target, scopedInvoke, container?.AutomationId, cancellationToken).ConfigureAwait(false);
 
         var waitedMs = 0;
         DoSettleResult? settle = null;
@@ -376,9 +392,27 @@ internal sealed partial class DoService
         return matches[0];
     }
 
-    private static ElementSnapshot ResolveScopedInvokeTarget(SnapshotDocument before, string elementRef, long hwnd)
+    private static ElementSnapshot ResolveInvokeContainer(SnapshotDocument snapshot, string elementRef, long hwnd)
     {
-        var element = ResolveUniqueTarget(before, elementRef, hwnd, allowExactName: true);
+        var container = ResolveUniqueTarget(snapshot, elementRef, hwnd);
+        if (string.IsNullOrWhiteSpace(container.AutomationId)
+            || snapshot.Elements.Count(element => element.Hwnd == hwnd
+                && element.AutomationId == container.AutomationId) != 1)
+        {
+            throw new WinAppLlmException("container_not_unique",
+                $"Container '{elementRef}' must have a unique AutomationId in window {hwnd}. No action was delivered.",
+                "Use find to identify an addressable container in the requested window.", 2);
+        }
+
+        return container;
+    }
+
+    private static ElementSnapshot ResolveScopedInvokeTarget(
+        SnapshotDocument before, string elementRef, long hwnd, ElementSnapshot? container)
+    {
+        var element = container is null
+            ? ResolveUniqueTarget(before, elementRef, hwnd, allowExactName: true)
+            : ResolveNamedDescendant(before, elementRef, container);
         if (!element.Enabled || element.Offscreen || !element.Invokable || element.Ref.StartsWith("unaddressable:", StringComparison.Ordinal))
         {
             throw new WinAppLlmException(
@@ -389,6 +423,66 @@ internal sealed partial class DoService
         }
 
         return element;
+    }
+
+    private static ElementSnapshot ResolveNamedDescendant(
+        SnapshotDocument snapshot, string name, ElementSnapshot container)
+    {
+        var path = container.AncestorPath.Append($"{container.Type}:{container.AutomationId}").ToArray();
+        var matches = snapshot.Elements
+            .Where(element => element.Hwnd == container.Hwnd && element.Invokable
+                && string.Equals(element.Name, name, StringComparison.OrdinalIgnoreCase)
+                && element.AncestorPath.Take(path.Length).SequenceEqual(path))
+            .Take(2)
+            .ToArray();
+        return matches.Length switch
+        {
+            1 => matches[0],
+            0 => throw new WinAppLlmException("element_not_found",
+                $"No invokable command named '{name}' was found inside '{container.Ref}'. No action was delivered.",
+                "Run find with --in and verify the command name.", 2),
+            _ => throw new WinAppLlmException("ref_ambiguous",
+                $"More than one invokable command named '{name}' was found inside '{container.Ref}'. No action was delivered.",
+                "Use a narrower container.", 2),
+        };
+    }
+
+    private static bool HasSameInvokeLocation(ElementSnapshot before, ElementSnapshot after, bool insideContainer) =>
+        before.AncestorPath.SequenceEqual(after.AncestorPath)
+        || insideContainer && before.Bounds is not null && after.Bounds is not null
+            && before.Bounds.SequenceEqual(after.Bounds)
+            && before.AncestorPath.Select(segment => segment.Split(':', 2)[0])
+                .SequenceEqual(after.AncestorPath.Select(segment => segment.Split(':', 2)[0]));
+
+    private async Task<ElementSnapshot> ResolveInvokeSelectorAsync(
+        SessionDocument session, ElementSnapshot candidate, string containerId, CancellationToken cancellationToken)
+    {
+        var arguments = new List<string> { "ui", "search", candidate.Name!, "-w",
+            candidate.Hwnd.ToString(CultureInfo.InvariantCulture), "--root", containerId, "--type", candidate.Type,
+            "--max", "32", "--json" };
+        if (!string.IsNullOrWhiteSpace(candidate.ClassName))
+        {
+            arguments.AddRange(["--class-name", candidate.ClassName]);
+        }
+
+        var result = await _client.RunAsync(arguments, session.OwnerId, cancellationToken).ConfigureAwait(false);
+        using var document = WinAppJson.ParseSuccess(result, "search scoped command");
+        var matches = FindService.ReadSearchMatches(document.RootElement, candidate.Hwnd)
+            .Where(element => string.Equals(element.Name, candidate.Name, StringComparison.OrdinalIgnoreCase)
+                && element.Type == candidate.Type && element.ClassName == candidate.ClassName)
+            .Take(2)
+            .ToArray();
+        if (WinAppJson.GetBoolean(document.RootElement, "hasMore") || matches.Length != 1
+            || !matches[0].Enabled || matches[0].Offscreen || !matches[0].Invokable
+            || matches[0].Bounds is null || candidate.Bounds is null || !matches[0].Bounds!.SequenceEqual(candidate.Bounds)
+            || !RuntimeSelector().IsMatch(matches[0].Ref) || matches[0].Ref == matches[0].AutomationId)
+        {
+            throw new WinAppLlmException("target_changed",
+                $"Could not verify the current selector for '{candidate.Name}' inside '{containerId}'. No action was delivered.",
+                "Run find and inspect the command again.", 2);
+        }
+
+        return matches[0];
     }
 
     /// <summary>Point input requires a unique visible element whose bounds contain the entire gesture.</summary>
@@ -475,15 +569,21 @@ internal sealed partial class DoService
         ActionPlan plan,
         DoTarget target,
         ElementSnapshot? scopedInvoke,
+        string? containerId,
         CancellationToken cancellationToken)
     {
         // A held-key gesture must finish in the child process even if this request is
         // cancelled: WinAppClient otherwise kills the child and skips its key-up cleanup.
         var deliveryToken = plan.Action == "hover-path" ? CancellationToken.None : cancellationToken;
-        var arguments = scopedInvoke is null
+        IReadOnlyList<string> arguments = scopedInvoke is null
             ? plan.BuildArguments(target.Hwnd)
-            : new[] { "ui", "invoke", scopedInvoke.Ref, "-w", target.Hwnd.ToString(CultureInfo.InvariantCulture),
-                "--type", scopedInvoke.Type, "--action", "invoke", "--json" };
+            : ["ui", "invoke", scopedInvoke.Ref, "-w", target.Hwnd.ToString(CultureInfo.InvariantCulture),
+                "--type", scopedInvoke.Type, "--action", "invoke", "--json"];
+        if (containerId is not null)
+        {
+            arguments = [.. arguments, "--root", containerId];
+        }
+
         var result = await _client.RunAsync(arguments, session.OwnerId, deliveryToken).ConfigureAwait(false);
         if (!result.Succeeded)
         {
@@ -820,6 +920,9 @@ internal sealed partial class DoService
     [GeneratedRegex(@"^(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.CultureInvariant)]
     private static partial Regex QualifiedTypeName();
 
+    [GeneratedRegex(@"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{4}$", RegexOptions.CultureInvariant)]
+    private static partial Regex RuntimeSelector();
+
     /// <summary>Validated action, its safety tier, and the upstream argument shape.</summary>
     private sealed record ActionPlan(string Action, string? Ref, string? Value, string Via, int Tier, ScreenPoint? Point, IReadOnlyList<ScreenPoint>? Path, string? HeldKey, bool RightClick)
     {
@@ -842,6 +945,11 @@ internal sealed partial class DoService
                     "--window requires a positive HWND and invoke or a point action.",
                     null,
                     2);
+            }
+
+            if (request.InRef is not null && (action != "invoke" || request.WindowHwnd is null || string.IsNullOrWhiteSpace(request.InRef)))
+            {
+                throw new WinAppLlmException("invalid_option", "--in requires a container ref and invoke --window.", null, 2);
             }
 
             if (request.RightClick && action != "click-point")

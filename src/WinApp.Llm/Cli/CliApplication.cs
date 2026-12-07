@@ -326,6 +326,11 @@ internal static class CliApplication
         var supportsWindow = action is "invoke" or "click-point" or "hover-point" or "hover-path";
         var window = new Option<long?>("--window") { Description = "Resolve the ref only in this HWND from find or snap." };
         if (supportsWindow) command.Options.Add(window);
+        var container = new Option<string?>("--in")
+        {
+            Description = "With --window, find the exact command name inside this container ref.",
+        };
+        if (action == "invoke") command.Options.Add(container);
         var target = new Option<string?>("--target") { Description = "Element ref that receives keys; defaults to the focused element." };
         var sessionOption = SessionOption();
         var expect = new Option<string[]>("--expect")
@@ -370,7 +375,8 @@ internal static class CliApplication
                     parseResult.GetValue(max),
                     action == "hover-path" ? parseResult.GetValue(heldKey) : null,
                     action == "click-point" && parseResult.GetValue(rightClick),
-                    supportsWindow ? parseResult.GetValue(window) : null),
+                    supportsWindow ? parseResult.GetValue(window) : null,
+                    action == "invoke" ? parseResult.GetValue(container) : null),
                 cancellationToken).ConfigureAwait(false);
         });
         return command;

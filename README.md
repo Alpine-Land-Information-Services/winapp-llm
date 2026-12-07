@@ -195,6 +195,18 @@ For an invokable menu command, `do invoke Save --window 5151 -s $session`
 resolves a unique exact accessible name inside the popup and uses UI
 Automation without focusing the popup. This needs upstream `invoke --action`.
 
+For a command whose toolbar IDs change when the panel is rebuilt, scope the
+invocation to a stable container:
+
+```powershell
+winapp-llm do invoke Save --window 4242 --in DocumentEditor -s $session
+```
+
+Use the command's exact accessible name and the container ref from `find`.
+The container needs a unique AutomationId. The command is invoked through its
+current UI Automation selector. This form needs upstream `search --root` and
+`invoke --root --action`.
+
 To move the pointer without clicking, use `do hover-point <canvas-selector> 640,480 -s $session --allow-input`. It uses the same target, bounds, foreground, and input-approval checks as `click-point`, and requires upstream `hover --at`. It does not hold a key during pointer movement. Verify the application state after the move.
 
 To hold a letter while moving through multiple points, use `do hover-path <canvas-selector> "100,200 300,200" --hold-key h -s $session --allow-input`. This requires a WinApp build supporting `hover --path` and `--hold-key`. The key is released after the gesture; if release fails, release it manually.

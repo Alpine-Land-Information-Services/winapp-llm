@@ -55,18 +55,21 @@ internal sealed class ReadService
             return new ReadResult(resolvedRef, root.Clone(), reboundFrom);
         }
 
+        var remaining = new HashSet<string>(properties, StringComparer.OrdinalIgnoreCase);
         var selected = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
-        foreach (var property in properties)
+        foreach (var property in propertyObject.EnumerateObject())
         {
-            var match = propertyObject.EnumerateObject().FirstOrDefault(candidate =>
-                string.Equals(candidate.Name, property, StringComparison.OrdinalIgnoreCase));
-            if (match.Name is not null)
+            if (remaining.Remove(property.Name))
             {
-                selected[match.Name] = match.Value.Clone();
+                selected[property.Name] = property.Value.Clone();
             }
         }
 
-        return new ReadResult(resolvedRef, JsonSerializer.SerializeToElement(selected, JsonDefaults.Compact), reboundFrom);
+        return new ReadResult(
+            resolvedRef,
+            JsonSerializer.SerializeToElement(selected, JsonDefaults.Compact),
+            reboundFrom,
+            remaining.Count == 0 ? null : remaining.Order(StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
     private async Task<ElementSnapshot?> ResolveStaleRefAsync(
@@ -192,4 +195,8 @@ internal sealed class ReadService
             cancellationToken);
 }
 
-internal sealed record ReadResult(string Ref, JsonElement Data, string? ReboundFrom);
+internal sealed record ReadResult(
+    string Ref,
+    JsonElement Data,
+    string? ReboundFrom,
+    IReadOnlyList<string>? UnavailableProperties = null);

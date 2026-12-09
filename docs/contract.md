@@ -8,8 +8,9 @@ public command or JSON shape.
 `winapp-llm` shells out to Microsoft `winapp >= 0.6.1`. It owns sessions,
 disk-resident snapshots, element matching, diffs, bounded output, verification,
 and the real-input gate. It does not implement UI Automation or input injection.
-One action, `do click-point`, needs `winapp >= 0.8.0`; it is detected at run
-time and does not raise the minimum for anything else.
+`do click-point` needs `winapp >= 0.8.0`; `do expand` and `do collapse` need
+`winapp >= 0.7.0`. Support is detected at run time without raising the general
+minimum.
 
 No command prints a UI tree. Output is one compact JSON value on stdout. A
 bounded digest is returned when evidence is larger than the requested `--max`;
@@ -81,6 +82,8 @@ state may have changed outside `do`. Rows expose selectors verbatim as `ref`.
 Filters include `--type`, `--exact`, and `--in <ref>`, which limits the search
 to one subtree of the latest snapshot.
 `read <ref>` reads selected properties or text without producing a tree.
+An explicit property list returns the available fields in `data` and lists any
+missing names in `unavailableProperties` when at least one was unavailable.
 When upstream rejects a stale ref, `read` makes one bounded rebind attempt using
 the newest retained snapshot that contains it plus a fresh search. A unique
 match returns the new `ref` and `reboundFrom`; missing and ambiguous matches
@@ -94,7 +97,10 @@ fail as `stale_ref_not_found` or `stale_ref_ambiguous` and are never guessed.
 before snap -> action -> expectation or settle -> after snap -> diff
 ```
 
-Slice 1 actions are `invoke`, `set-value`, `keys`, `click`, and `click-point`.
+Actions are `invoke`, `expand`, `collapse`, `set-value`, `keys`, `click`, and
+`click-point`. `expand` and `collapse` use the exact upstream ExpandCollapsePattern
+action on the supplied control. They verify the resulting expansion state even
+when the caller also passes `--expect`.
 `click` and `click-point` are T2 and require `--allow-input`; only they and
 `keys` accept that flag.
 `--via post-message|send-input` applies only to `keys`. Each `--expect` option
@@ -105,6 +111,8 @@ carries exactly one clause; repeat it for more. Expectations are:
 - `gone:<ref>`
 - `value:<ref>=<value>`
 - `toggle:<ref>=on|off|indeterminate`
+- `expand:<ref>=expanded|collapsed`
+- `exits:process`
 
 Multiple `--expect` values are ANDed. `appears` matches element names or
 automation IDs present in the final snapshot case-insensitively. Values are
@@ -121,7 +129,7 @@ snapshot is pre-satisfied: it is met immediately, listed in `preSatisfied`, and
 warned about because it does not prove a transition. When every clause is
 pre-satisfied, `waitedMs` is exactly `0` and no `wait-for` probe is issued.
 
-`value:` and `toggle:` clauses are bound to the element their ref addressed in
+`value:`, `toggle:`, and `expand:` clauses are bound to the element their ref addressed in
 the before snapshot. Final evaluation prefers the exact ref in the after
 snapshot; when that ref is gone because the control was re-created, the bound
 element is re-resolved by its unique `(hwnd, structuralKey)`, `refStale` is
@@ -188,6 +196,12 @@ not prove which element received the click: an overlapping popup or child may
 take it. Callers must keep the window and layout stationary and verify the
 resulting application state with `--expect` or follow-up evidence.
 
+An explicit `exits:process` expectation checks the pinned process instance
+after successful delivery. A verified exit produces a terminal after snapshot
+with `processExited: true`, no windows or elements, and no after screenshot.
+The timeout still applies, and any other clauses are evaluated against the final
+snapshot. Loss of the main HWND by itself does not prove that the process exited.
+
 ### shot
 
 Captures a window or element to the session evidence directory and returns its
@@ -203,11 +217,13 @@ embeds a full tree or image.
 ## Safety tiers
 
 - T0: `doctor`, `session`, `snap`, `diff`, `find`, `read`, and ordinary `shot`.
-- T1: UIA `invoke`, `set-value`, and post-message `keys`.
+- T1: UIA `invoke`, `expand`, `collapse`, `set-value`, and post-message `keys`.
 - T2: mouse actions and `send-input` keys. Refuse without `--allow-input` using
   error code `input_not_allowed`.
 - T3: if an action creates a new window containing destructive confirmation
-  language, return `paused: confirmation_dialog` and never answer it.
+  language, return `paused: confirmation_dialog` and never answer it. Match
+  complete words in window titles and element names so framework class names
+  with embedded verbs do not trigger a pause.
 
 The `--allow-input` flag records that the calling agent obtained user approval;
 upstream foreground and interactive-desktop guards remain authoritative.

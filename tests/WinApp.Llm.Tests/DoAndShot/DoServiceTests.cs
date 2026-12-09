@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using WinApp.Llm.Core;
 using Xunit;
 
@@ -267,6 +268,119 @@ public sealed class DoServiceTests
 
         Assert.Equal("confirmation_dialog", result.Paused);
         Assert.Equal(0, result.ExitCode);
+    }
+
+    [Fact]
+    public async Task Invoke_NewWindowWithEditorTypeName_DoesNotPause()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            host.OpenPopup("Data options", "[" + DoTestHost.Element("DataItem", "Widgets.Editors.DeleteButtonInfo", "dat-editor") + "]");
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "btn-save-bbbb", null, ["appears:window:Data options"]), CancellationToken.None);
+
+        Assert.True(result.Expect!.Met);
+        Assert.Null(result.Paused);
+    }
+
+    [Theory]
+    [InlineData("expand", "Collapsed", "Expanded", true)]
+    [InlineData("collapse", "Expanded", "Collapsed", true)]
+    [InlineData("expand", "Collapsed", "Collapsed", false)]
+    public async Task ChangeExpansion_RequiresExactPatternAndVerifiesState(
+        string action, string before, string after, bool succeeds)
+    {
+        using var host = new DoTestHost();
+        const string element = "cmb-options";
+        static string Tree(string state) =>
+            "[" + DoTestHost.Element("ComboBox", "Options", element, expandState: state) + "]";
+        host.OpenPopup("Options dialog", Tree(before));
+        host.Client.On("invoke", _ =>
+        {
+            host.Trees[DoTestHost.PopupHwnd] = Tree(after);
+            return ScriptedWinAppClient.Ok("""{"pattern":"ExpandCollapsePattern"}""");
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest(action, element, null, [], TimeoutMs: 1), CancellationToken.None);
+
+        var invocation = Assert.Single(host.Client.CallsTo("invoke"));
+        Assert.Equal(["ui", "invoke", element, "-w", DoTestHost.PopupHwnd.ToString(), "--action", action, "--json"], invocation);
+        Assert.Equal("T1", result.Tier);
+        Assert.Equal("uia:ExpandCollapsePattern", result.Delivered.Via);
+        Assert.Equal(succeeds, result.Expect!.Met);
+        Assert.Equal(succeeds ? 0 : 1, result.ExitCode);
+        Assert.Contains(host.Client.CallsTo("wait-for"), call => call.Contains("ExpandCollapseState"));
+    }
+
+    [Fact]
+    public async Task Expand_WithoutUpstreamActionOption_RefusesBeforeAnySnapshot()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("--cli-schema", _ =>
+            ScriptedWinAppClient.Ok("""{"subcommands":{"invoke":{"options":{}}}}"""));
+
+        var exception = await Assert.ThrowsAsync<WinAppLlmException>(() => host.Do.RunAsync(
+            host.Session, new DoRequest("expand", "cmb-options", null, []), CancellationToken.None));
+
+        Assert.Equal("upstream_unsupported", exception.Code);
+        Assert.Single(host.Client.Calls);
+        Assert.Empty(host.Client.CallsTo("invoke"));
+        Assert.Equal(1, host.Session.NextSnapshotNumber);
+    }
+
+    [Fact]
+    public async Task Invoke_ExpectedProcessExit_PersistsTerminalSnapshot()
+    {
+        using var process = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c set /p wait=")
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            CreateNoWindow = true,
+        })!;
+        using var input = process.StandardInput;
+        using var host = new DoTestHost(process);
+        host.Client.On("invoke", _ =>
+        {
+            input.Close();
+            host.Windows.Clear();
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session,
+            new DoRequest("invoke", "btn-save-bbbb", null, ["exits:process", "gone:btn-save-bbbb"]),
+            CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.True(result.Delivered.Ok);
+        Assert.True(result.Expect!.Met);
+        Assert.Equal(0, result.After.Windows);
+        Assert.Equal(1, result.Diff.WindowsRemoved);
+        Assert.Null(result.Evidence.After);
+        Assert.Single(host.Client.CallsTo("inspect"));
+        var after = await host.Store.LoadSnapshotAsync(host.Session, result.After.Snap, CancellationToken.None);
+        Assert.True(after.ProcessExited);
+        Assert.Equal(process.Id, after.Target.ProcessId);
+    }
+
+    [Fact]
+    public async Task Invoke_ExpectedProcessExit_RemainsUnmetWhenProcessSurvives()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ => ScriptedWinAppClient.Ok(InvokeJson));
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "btn-save-bbbb", null, ["exits:process"], TimeoutMs: 1), CancellationToken.None);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.True(result.Delivered.Ok);
+        Assert.Equal(["exits:process"], result.Expect!.Unmet);
+        Assert.Equal(1, result.After.Windows);
     }
 
     [Fact]

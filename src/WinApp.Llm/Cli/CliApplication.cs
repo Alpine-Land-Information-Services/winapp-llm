@@ -266,6 +266,11 @@ internal static class CliApplication
                     fields["reboundFrom"] = result.ReboundFrom;
                 }
 
+                if (result.UnavailableProperties is not null)
+                {
+                    fields["unavailableProperties"] = result.UnavailableProperties;
+                }
+
                 return fields;
             }).ConfigureAwait(false));
         return command;
@@ -275,6 +280,8 @@ internal static class CliApplication
     {
         var command = new Command("do", "Capture before/action/after evidence and return a bounded verified diff.");
         command.Subcommands.Add(BuildDoAction(runtime, "invoke", "Invoke one UIA element.", requiresRef: true, valueName: null));
+        command.Subcommands.Add(BuildDoAction(runtime, "expand", "Expand one UIA control and verify the result.", requiresRef: true, valueName: null));
+        command.Subcommands.Add(BuildDoAction(runtime, "collapse", "Collapse one UIA control and verify the result.", requiresRef: true, valueName: null));
         command.Subcommands.Add(BuildDoAction(runtime, "set-value", "Set one UIA value.", requiresRef: true, valueName: "value"));
         command.Subcommands.Add(BuildDoAction(runtime, "keys", "Send keys to the focused or selected element.", requiresRef: false, valueName: "keys"));
         command.Subcommands.Add(BuildDoAction(runtime, "click", "Click one element with real mouse input.", requiresRef: true, valueName: null));
@@ -316,7 +323,7 @@ internal static class CliApplication
         var sessionOption = SessionOption();
         var expect = new Option<string[]>("--expect")
         {
-            Description = "One clause per --expect; repeat for more, all must hold. Forms: appears:<text> | appears:window:<title> | gone:<ref> | value:<ref>=<text> | toggle:<ref>=on|off|indeterminate",
+            Description = "One clause per --expect; repeat for more, all must hold. Forms: appears:<text> | appears:window:<title> | gone:<ref> | value:<ref>=<text> | toggle:<ref>=on|off|indeterminate | expand:<ref>=expanded|collapsed | exits:process",
         };
         var timeout = new Option<int>("--timeout") { Description = "Milliseconds to wait for --expect clauses; without --expect the settle wait is min(--timeout, 1500).", DefaultValueFactory = _ => 5000 };
         var allowInput = new Option<bool>("--allow-input") { Description = "Assert that the user approved real mouse or SendInput control." };

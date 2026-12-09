@@ -14,26 +14,27 @@ internal sealed class DoTestHost : IDisposable
     public const long MainHwnd = 4242;
     public const long PopupHwnd = 5151;
 
-    public DoTestHost()
+    public DoTestHost(Process? pinnedProcess = null)
     {
         Root = Path.Combine(Path.GetTempPath(), "winapp-llm-tests", Guid.NewGuid().ToString("N"));
         Store = new SessionStore(Root);
-        using var process = Process.GetCurrentProcess();
+        using var current = Process.GetCurrentProcess();
+        var process = pinnedProcess ?? current;
         Session = Store.CreateAsync(
-            new TargetStatus(Environment.ProcessId, "test", MainHwnd, "Test Window"),
+            new TargetStatus(process.Id, "test", MainHwnd, "Test Window"),
             process.StartTime.ToUniversalTime().Ticks,
             ownsProcess: false,
             CancellationToken.None).GetAwaiter().GetResult();
 
         Trees[MainHwnd] = DefaultTree();
-        var pid = Environment.ProcessId;
+        var pid = process.Id;
         Client
             .On("status", _ => ScriptedWinAppClient.Ok(
                 $$"""{"processId":{{pid}},"processName":"test","windowTitle":"Test Window","hwnd":{{MainHwnd}} }"""))
             .On("list-windows", _ => ScriptedWinAppClient.Ok(WindowsJson()))
             .On("--cli-schema", _ => ScriptedWinAppClient.Ok(UpstreamSupportsClickAt
-                ? """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--window":{},"--at":{}}}}}"""
-                : """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--window":{}}}}}"""))
+                ? """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--window":{},"--at":{}}},"invoke":{"options":{"--action":{}}}}}"""
+                : """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--window":{}}},"invoke":{"options":{"--action":{}}}}}"""))
             .On("inspect", arguments =>
             {
                 BeforeInspect?.Invoke();
@@ -87,9 +88,10 @@ internal sealed class DoTestHost : IDisposable
         int width = 10,
         int height = 10,
         bool enabled = true,
-        bool offscreen = false) =>
+        bool offscreen = false,
+        string? expandState = null) =>
         $$"""
-        {"type":"{{type}}","name":"{{name}}","selector":"{{selector}}","automationId":{{JsonSerializer.Serialize(automationId)}},"value":{{JsonSerializer.Serialize(value)}},"toggleState":{{JsonSerializer.Serialize(toggleState)}},"isEnabled":{{JsonSerializer.Serialize(enabled)}},"isOffscreen":{{JsonSerializer.Serialize(offscreen)}},"x":{{x}},"y":{{y}},"width":{{width}},"height":{{height}},"children":{{children}}}
+        {"type":"{{type}}","name":"{{name}}","selector":"{{selector}}","automationId":{{JsonSerializer.Serialize(automationId)}},"value":{{JsonSerializer.Serialize(value)}},"toggleState":{{JsonSerializer.Serialize(toggleState)}},"expandState":{{JsonSerializer.Serialize(expandState)}},"isEnabled":{{JsonSerializer.Serialize(enabled)}},"isOffscreen":{{JsonSerializer.Serialize(offscreen)}},"x":{{x}},"y":{{y}},"width":{{width}},"height":{{height}},"children":{{children}}}
         """;
 
     public static string DefaultTree() =>
@@ -127,7 +129,7 @@ internal sealed class DoTestHost : IDisposable
 
     private string WindowsJson()
     {
-        var pid = Environment.ProcessId;
+        var pid = Session.ProcessId;
         return "[" + string.Join(',', Windows.Select(window =>
             $$"""{"hwnd":{{window.Hwnd}},"processId":{{pid}},"title":{{JsonSerializer.Serialize(window.Title)}},"className":"W","width":800,"height":600,"ownerHwnd":0,"isForeground":true}""")) + "]";
     }

@@ -87,6 +87,16 @@ internal sealed class SnapshotService
             : snapshot;
     }
 
+    internal Task<SnapshotDocument> RecordProcessExitAsync(
+        SessionDocument session, TargetSnapshot target, CancellationToken cancellationToken) =>
+        _store.SaveSnapshotAsync(session, new SnapshotDocument
+        {
+            CapturedAt = DateTimeOffset.UtcNow,
+            Target = target,
+            ProcessExited = true,
+            ContentHash = ComputeContentHash([], [], null),
+        }, cancellationToken);
+
     public SnapshotScope ResolveScope(SnapshotDocument snapshot, string elementRef)
     {
         ArgumentNullException.ThrowIfNull(snapshot);

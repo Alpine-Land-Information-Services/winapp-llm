@@ -132,7 +132,7 @@ internal sealed partial class DoService
 
     private const int ProbeTimeoutMs = 200;
     private const int MaxSettleMs = 1500;
-    private static readonly string[] SupportedActions = ["invoke", "set-value", "keys", "click", "click-point"];
+    private static readonly string[] SupportedActions = ["invoke", "expand", "collapse", "set-value", "keys", "click", "click-point"];
 
     private readonly IWinAppClient _client;
     private readonly SessionStore _store;
@@ -153,7 +153,16 @@ internal sealed partial class DoService
         ArgumentNullException.ThrowIfNull(request);
 
         var plan = ActionPlan.Create(request);
-        var expectations = request.Expect.Select(Expectation.Parse).ToArray();
+        var expectations = request.Expect.Select(Expectation.Parse).ToList();
+        if (plan.Action is "expand" or "collapse")
+        {
+            var state = plan.Action == "expand" ? "Expanded" : "Collapsed";
+            var raw = $"expand:{plan.Ref}={state.ToLowerInvariant()}";
+            if (!expectations.Any(expectation => string.Equals(expectation.Raw, raw, StringComparison.OrdinalIgnoreCase)))
+            {
+                expectations.Add(new Expectation(ExpectationKind.Expand, raw, plan.Ref!, plan.Ref, state));
+            }
+        }
         if (plan.Tier == 2 && !request.AllowInput)
         {
             throw new WinAppLlmException(
@@ -165,7 +174,11 @@ internal sealed partial class DoService
 
         if (plan.Point is not null)
         {
-            await EnsureClickAtSupportedAsync(cancellationToken).ConfigureAwait(false);
+            await EnsureUpstreamOptionSupportedAsync("click", "--at", plan.Action, cancellationToken).ConfigureAwait(false);
+        }
+        else if (plan.Action is "expand" or "collapse")
+        {
+            await EnsureUpstreamOptionSupportedAsync("invoke", "--action", plan.Action, cancellationToken).ConfigureAwait(false);
         }
 
         var warnings = new List<string>();
@@ -181,11 +194,18 @@ internal sealed partial class DoService
             await EnsurePointTargetUnchangedAsync(session, pointTarget, cancellationToken).ConfigureAwait(false);
         }
 
+        using var expectedExit = expectations.Any(expectation => expectation.Kind == ExpectationKind.ProcessExit)
+            ? TargetValidator.OpenPinnedProcess(session)
+            : null;
         var delivered = await DeliverAsync(session, plan, target.Hwnd, cancellationToken).ConfigureAwait(false);
 
         var waitedMs = 0;
         DoSettleResult? settle = null;
-        if (delivered.Ok && expectations.Length > 0)
+        if (delivered.Ok && expectedExit is not null)
+        {
+            waitedMs = await WaitForExitAsync(expectedExit, request.TimeoutMs, cancellationToken).ConfigureAwait(false);
+        }
+        else if (delivered.Ok && expectations.Count > 0)
         {
             waitedMs = await WaitForExpectationsAsync(session, before, expectations, request.TimeoutMs, cancellationToken)
                 .ConfigureAwait(false);
@@ -195,10 +215,13 @@ internal sealed partial class DoService
             settle = await SettleAsync(session, target.Hwnd, request.TimeoutMs, cancellationToken).ConfigureAwait(false);
         }
 
-        var after = await _snapshots.TakeAsync(session, scope: null, persist: true, cancellationToken).ConfigureAwait(false);
-        var afterShot = await CaptureEvidenceAsync(session, after.Number, warnings, cancellationToken).ConfigureAwait(false);
+        var after = await CaptureAfterAsync(session, before.Target, delivered.Ok ? expectedExit : null, cancellationToken)
+            .ConfigureAwait(false);
+        var afterShot = after.ProcessExited
+            ? null
+            : await CaptureEvidenceAsync(session, after.Number, warnings, cancellationToken).ConfigureAwait(false);
         var diff = SnapshotDiffer.Compute(before, after, new DiffOptions());
-        var expect = expectations.Length > 0 ? Evaluate(expectations, before, after, waitedMs, warnings) : null;
+        var expect = expectations.Count > 0 ? Evaluate(expectations, before, after, waitedMs, warnings) : null;
         var paused = DetectConfirmationPause(diff, after);
         var exitCode = !delivered.Ok || expect is { Met: false } ? 1 : 0;
 
@@ -269,8 +292,8 @@ internal sealed partial class DoService
             : new DoTarget(focused.Ref, focused.Type, focused.Name, focused.Hwnd);
     }
 
-    /// <summary>Point clicks need upstream <c>ui click --at</c>; older winapp builds are refused before any snapshot.</summary>
-    private async Task EnsureClickAtSupportedAsync(CancellationToken cancellationToken)
+    private async Task EnsureUpstreamOptionSupportedAsync(
+        string command, string option, string action, CancellationToken cancellationToken)
     {
         var result = await _client.RunAsync(["ui", "--cli-schema"], ownerId: null, cancellationToken).ConfigureAwait(false);
         if (result.Succeeded && TryParse(result.StandardOutput, out var document))
@@ -280,21 +303,24 @@ internal sealed partial class DoService
                 if (document.RootElement.ValueKind == JsonValueKind.Object
                     && document.RootElement.TryGetProperty("subcommands", out var subcommands)
                     && subcommands.ValueKind == JsonValueKind.Object
-                    && subcommands.TryGetProperty("click", out var click)
-                    && click.ValueKind == JsonValueKind.Object
-                    && click.TryGetProperty("options", out var options)
+                    && subcommands.TryGetProperty(command, out var subcommand)
+                    && subcommand.ValueKind == JsonValueKind.Object
+                    && subcommand.TryGetProperty("options", out var options)
                     && options.ValueKind == JsonValueKind.Object
-                    && options.TryGetProperty("--at", out _))
+                    && options.TryGetProperty(option, out _))
                 {
                     return;
                 }
             }
         }
 
+        var pointClick = action == "click-point";
+        var minimumVersion = pointClick ? "0.8.0" : "0.7.0";
         throw new WinAppLlmException(
             "upstream_unsupported",
-            "The installed winapp has no 'ui click --at' option, which click-point requires (added in winapp 0.8.0). No input was sent.",
-            "Upgrade Microsoft.WinAppCli to 0.8.0 or newer, then run winapp-llm doctor.",
+            $"The installed winapp has no 'ui {command} {option}' option, which {action} requires (added in winapp {minimumVersion}). "
+                + (pointClick ? "No input was sent." : "No action was sent."),
+            $"Upgrade Microsoft.WinAppCli to {minimumVersion} or newer, then run winapp-llm doctor.",
             2);
     }
 
@@ -485,6 +511,42 @@ internal sealed partial class DoService
         }
 
         return new DoDelivery(true, plan.ViaLabel(pattern), null, null, warnings);
+    }
+
+    private static async Task<int> WaitForExitAsync(
+        Process process, int timeoutMs, CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(timeoutMs);
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The final snapshot will leave the exit expectation unmet if the process is still running.
+        }
+
+        return (int)Math.Min(stopwatch.ElapsedMilliseconds, int.MaxValue);
+    }
+
+    private async Task<SnapshotDocument> CaptureAfterAsync(
+        SessionDocument session, TargetSnapshot target, Process? expectedExit, CancellationToken cancellationToken)
+    {
+        if (expectedExit?.HasExited != true)
+        {
+            try
+            {
+                return await _snapshots.TakeAsync(session, scope: null, persist: true, cancellationToken).ConfigureAwait(false);
+            }
+            catch (WinAppLlmException exception) when (exception.Code == "target_changed" && expectedExit?.HasExited == true)
+            {
+                // The process exited between the check and the live snapshot attempt.
+            }
+        }
+
+        return await _snapshots.RecordProcessExitAsync(session, target, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<int> WaitForExpectationsAsync(
@@ -763,7 +825,7 @@ internal sealed partial class DoService
         }
     }
 
-    [GeneratedRegex("delete|remove|overwrite|replace|permanently|discard", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\b(?:delet(?:e[ds]?|ing|ion)|remov(?:e[ds]?|ing|al)|overwrit(?:e[sd]?|ing|ten)|overwrote|replac(?:e[ds]?|ing|ement)|permanently|discard(?:s|ed|ing)?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DestructiveLanguage();
 
     /// <summary>Validated action, its safety tier, and the upstream argument shape.</summary>
@@ -777,11 +839,11 @@ internal sealed partial class DoService
                 throw new WinAppLlmException(
                     "invalid_action",
                     $"Action '{request.Action}' is not supported.",
-                    "Use invoke, set-value, keys, click, or click-point.",
+                    "Use invoke, expand, collapse, set-value, keys, click, or click-point.",
                     2);
             }
 
-            if (action is "invoke" or "set-value" or "click" or "click-point" && string.IsNullOrWhiteSpace(request.Ref))
+            if (action != "keys" && string.IsNullOrWhiteSpace(request.Ref))
             {
                 throw Missing(action, "a target ref");
             }
@@ -833,6 +895,8 @@ internal sealed partial class DoService
             {
                 case "invoke":
                     return ["ui", "invoke", Ref!, "-w", window, "--json"];
+                case "expand" or "collapse":
+                    return ["ui", "invoke", Ref!, "-w", window, "--action", Action, "--json"];
                 case "set-value":
                     return ["ui", "set-value", Ref!, Value!, "-w", window, "--json"];
                 case "click":
@@ -859,7 +923,7 @@ internal sealed partial class DoService
 
         public string ViaLabel(string? pattern) => Action switch
         {
-            "invoke" => $"uia:{pattern ?? "invoke"}",
+            "invoke" or "expand" or "collapse" => $"uia:{pattern ?? Action}",
             "set-value" => "uia:set-value",
             "click" => "mouse:click",
             "click-point" => "mouse:click-point",

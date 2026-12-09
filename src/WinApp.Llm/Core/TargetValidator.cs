@@ -35,25 +35,40 @@ internal sealed class TargetValidator
             throw TargetChanged(session, "The pinned HWND now identifies a different target.");
         }
 
+        using var process = OpenPinnedProcess(session);
+        return new TargetStatus(
+            processId,
+            WinAppJson.GetString(root, "processName") ?? session.ProcessName,
+            hwnd,
+            WinAppJson.GetString(root, "windowTitle") ?? "");
+    }
+
+    internal static Process OpenPinnedProcess(SessionDocument session)
+    {
+        Process process;
         try
         {
-            using var process = Process.GetProcessById(session.ProcessId);
-            var currentStartTicks = process.StartTime.ToUniversalTime().Ticks;
-            if (currentStartTicks != session.ProcessStartTimeUtcTicks)
-            {
-                throw TargetChanged(session, "The process ID was reused by a newer process.");
-            }
+            process = Process.GetProcessById(session.ProcessId);
         }
         catch (ArgumentException)
         {
             throw TargetChanged(session, "The pinned process is no longer running.");
         }
 
-        return new TargetStatus(
-            processId,
-            WinAppJson.GetString(root, "processName") ?? session.ProcessName,
-            hwnd,
-            WinAppJson.GetString(root, "windowTitle") ?? "");
+        try
+        {
+            if (process.StartTime.ToUniversalTime().Ticks != session.ProcessStartTimeUtcTicks)
+            {
+                throw TargetChanged(session, "The process ID was reused by a newer process.");
+            }
+
+            return process;
+        }
+        catch
+        {
+            process.Dispose();
+            throw;
+        }
     }
 
     private static WinAppLlmException TargetChanged(SessionDocument session, string detail) =>

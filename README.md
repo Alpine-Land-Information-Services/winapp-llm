@@ -53,8 +53,8 @@ installs `winapp-llm.exe` and its license under
 `%LOCALAPPDATA%\Programs\winapp-llm`, adds that directory to the user and
 current-process `PATH`, and runs `winapp-llm doctor`. If Microsoft `winapp` is
 missing or older than 0.8.0, the installer installs or upgrades it through
-WinGet, so every command including `do click-point` works afterwards. It does
-not require administrator access, npm, or a .NET installation.
+WinGet. The installer requires no administrator access, npm, or .NET installation.
+Optional gestures may require a custom upstream build.
 
 For a manual installation, download `winapp-llm-v0.3.0-win-x64.zip` from the
 [latest GitHub release](https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/latest),
@@ -180,6 +180,9 @@ click, and a window that moved after you read the rectangle shifts where the
 point lands. The result's `point.targetBounds` reports the rectangle the point
 was checked against.
 
+Pass `--shift` for a Shift-click with a build supporting `ui click --shift`.
+This option requires a left click and cannot be combined with `--right`.
+
 Pass `--right` to open a context menu at the chosen point:
 
 ```powershell
@@ -217,6 +220,17 @@ current UI Automation selector. This form needs upstream `search --root` and
 To move the pointer without clicking, use `do hover-point <canvas-selector> 640,480 -s $session --allow-input`. It uses the same target, bounds, foreground, and input-approval checks as `click-point`, and requires upstream `hover --at`. It does not hold a key during pointer movement. Verify the application state after the move.
 
 To hold a letter while moving through multiple points, use `do hover-path <canvas-selector> "100,200 300,200" --hold-key h -s $session --allow-input`. This requires a WinApp build supporting `hover --path` and `--hold-key`. The key is released after the gesture; if release fails, release it manually.
+
+Use `winapp-llm do ctrl-hover <ref> 640,480 -s <session> --allow-input` with
+explicit approval for mouse and keyboard control. It moves once without a click.
+Inspect `evidence.preview` for the visible window while Ctrl was held. Keep the
+window unobscured. This optional action requires a local WinApp CLI build with
+`ui hover --ctrl-preview`. Standard 0.8.0 lacks this option and the wrapper
+refuses before input.
+
+For window-relative input without inspecting elements, see
+[window-based input](docs/contract.md#window-based-input). Both `window-click`
+and `window-keys` require explicit approval and a compatible WinApp build.
 
 `click-point` requires Microsoft `winapp` 0.8.0 or newer and reports
 `upstream_unsupported` on older versions; upgrade with

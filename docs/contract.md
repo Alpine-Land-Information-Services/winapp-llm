@@ -40,6 +40,11 @@ Errors are stable and actionable:
 explicit through `-s` or `WINAPP_LLM_SESSION`. State lives under
 `%LOCALAPPDATA%\winapp-llm\sessions\<session-id>\`.
 
+Use `session open --pid <pid> --title-prefix <prefix>` when the process can
+show transient startup windows. Only titles with the given case-insensitive
+prefix are eligible. If none matches, the command returns `window_not_found`
+and creates no session. Retry once the expected window is ready.
+
 Each command verifies that the pinned PID and HWND still identify the same
 target. Snapshots may contain visible UI names and values; they remain local.
 Password redaction is inherited from upstream `winapp`.
@@ -89,6 +94,30 @@ the newest retained snapshot that contains it plus a fresh search. A unique
 match returns the new `ref` and `reboundFrom`; missing and ambiguous matches
 fail as `stale_ref_not_found` or `stale_ref_ambiguous` and are never guessed.
 
+### Window-based input
+
+Use `do window-click 80,40 -s s-example --allow-input` when reading UI
+Automation would change the behavior under investigation. Coordinates are
+physical pixels from the chosen window's top-left corner. Use `--window` for
+a visible dialog owned by the pinned process and window. Use `--shift` for a
+Shift-click. A covered point or moving window blocks the click. This command
+requires a winapp build that supports `ui click --window-relative` and
+`ui screenshot --native-window`. `shot --screen --native-window` captures the
+current foreground window in the session without activating it or querying UI Automation.
+
+`do window-keys "alt+e" -s s-example --allow-input` sends real keys to the same
+pinned window. `session windows -s s-example` lists the pinned window and its
+owned dialogs without reading element properties. `session activate --window HWND`
+requests foreground for an explicit session window and verifies that it became
+active. It does not send keyboard or mouse input.
+
+Both actions save a PNG and a window list before and after delivery. The
+response includes the evidence paths and a bounded list of opened and closed
+windows. Verification can use a visible window title with `--expect-window`
+or independent application data. A successful action without an expectation
+confirms delivery and evidence capture. It does not validate the application's
+response. Use `--settle-ms` to set the delay before the after capture.
+
 ### do
 
 `do` always performs:
@@ -98,11 +127,12 @@ before snap -> action -> expectation or settle -> after snap -> diff
 ```
 
 Actions are `invoke`, `expand`, `collapse`, `set-value`, `keys`, `click`,
-`click-point`, `hover-point`, and `hover-path`. `expand` and `collapse` use the exact upstream ExpandCollapsePattern
+`click-point`, `hover-point`, `ctrl-hover`, and `hover-path`. `expand` and `collapse` use the exact upstream ExpandCollapsePattern
 action on the supplied control. They verify the resulting expansion state even
 when the caller also passes `--expect`.
-`click`, `click-point`, `hover-point`, and `hover-path` are T2 and require `--allow-input`; only they and
-`keys` accept that flag.
+`click`, `click-point`, `hover-point`, `ctrl-hover`, and `hover-path` are T2 and require `--allow-input`; the window input actions also require it.
+`keys` requires approval when using `send-input`.
+
 For an owned popup that disappears when activated for a click, use
 `do invoke <ref-or-name> --window <hwnd>`. It requires a unique ref or, if
 there is no ref match, a unique exact accessible name in that HWND. The element
@@ -191,6 +221,13 @@ the first snapshot.
 
 The last pre-delivery check inspects the target window and requires the same unique ref, structural identity, availability and bounds; a selector-scoped inspect can resolve a different element when a name matches the ref.
 
+Combining `--shift` with `--right` is refused. Once a Shift-click starts,
+cancellation waits for upstream to release the key.
+Add `--shift` to hold Shift during the click, for example
+`do click-point <ref> 640,480 --shift --allow-input`. This requires an upstream
+build that advertises `--shift` for `ui click`. The delivery and session log
+record `via: "mouse:click-point:shift"`.
+
 The point is passed to upstream `ui click --at x,y -w <hwnd>`, where `<hwnd>`
 is the window that contains the ref. The wrapper forwards `--right` when set
 and records that delivery as `mouse:click-point:right`. Upstream rejects a selector combined with
@@ -201,8 +238,8 @@ this order:
 1. The point must be two integers, else `invalid_point`.
 2. Without `--allow-input` the action fails as `input_not_allowed` before any
    upstream call.
-3. `ui --cli-schema` must list `--at` under `click`, else
-   `upstream_unsupported` before the first snapshot.
+3. `ui --cli-schema` must list `--at` under `click`, plus `--shift` or `--right` when
+   requested, else `upstream_unsupported` before the first snapshot.
 4. In the before snapshot the ref must identify exactly one element across the
    session, or within the requested `--window` (`element_not_found`,
    `ref_ambiguous`). The element must be enabled and onscreen, with a bounding
@@ -236,12 +273,30 @@ with `processExited: true`, no windows or elements, and no after screenshot.
 The timeout still applies, and any other clauses are evaluated against the final
 snapshot. Loss of the main HWND by itself does not prove that the process exited.
 
+#### ctrl-hover
+
+`do ctrl-hover <ref> <x,y> --allow-input` moves the pointer once while holding
+Ctrl, without a click. It uses the same point guards and T2 approval as
+`click-point`. The upstream schema must advertise both `--at` and
+`--ctrl-preview` for `ui hover`. Otherwise the action returns
+`upstream_unsupported` before the first snapshot. There is no key-only fallback.
+
+The upstream action captures the visible window after an 800 ms dwell and
+releases Ctrl before returning. Keep the window unobscured. The image may
+include overlaps. Inspect `evidence.preview` for the transient state. The
+after snapshot and expectations describe the state after release. A missing
+preview fails delivery even if the pointer already moved. Never retry input
+automatically.
+
 ### shot
 
 Captures a window or element to the session evidence directory and returns its
-path and dimensions. `--screen` uses upstream screen capture, foregrounds the
-target, and reports `foregroundChanged: true`. Annotation and pixel diff are
-Slice 2.
+path and dimensions. For a ref backed by a snapshot AutomationId, the wrapper
+passes the snapshot's control type when upstream supports typed screenshots.
+This keeps a text match on a different type from cropping the wrong control.
+Older versions retain their selector behavior. `--screen` uses upstream screen
+capture, foregrounds the target, and reports `foregroundChanged: true`.
+Annotation and pixel diff are Slice 2.
 
 ### session log
 
@@ -253,7 +308,8 @@ embeds a full tree or image.
 - T0: `doctor`, `session`, `snap`, `diff`, `find`, `read`, and ordinary `shot`.
 - T1: UIA `invoke`, `expand`, `collapse`, `set-value`, and post-message `keys`.
 - T2: mouse actions and `send-input` keys. Refuse without `--allow-input` using
-  error code `input_not_allowed`.
+  error code `input_not_allowed` for element input and `input_confirmation_required`
+  for window input.
 - T3: if an action creates a new window containing destructive confirmation
   language, return `paused: confirmation_dialog` and never answer it. An untitled
   popup whose accessible tree consists only of a root Menu, menu items, and

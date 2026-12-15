@@ -18,7 +18,8 @@ internal sealed record DoRequest(
     string? HeldKey = null,
     bool RightClick = false,
     long? WindowHwnd = null,
-    string? InRef = null);
+    string? InRef = null,
+    bool HoldShift = false);
 
 internal sealed class DoResult
 {
@@ -94,7 +95,7 @@ internal sealed record DoExpectResult(
 
 internal sealed record DoSettleResult(bool Stable, int WaitedMs);
 
-internal sealed record DoEvidence(string? Before, string? After);
+internal sealed record DoEvidence(string? Before, string? After, string? Preview = null);
 
 internal sealed class DoDiffDigest
 {
@@ -136,7 +137,7 @@ internal sealed partial class DoService
 
     private const int ProbeTimeoutMs = 200;
     private const int MaxSettleMs = 1500;
-    private static readonly string[] SupportedActions = ["invoke", "expand", "collapse", "set-value", "keys", "click", "click-point", "hover-point", "hover-path"];
+    private static readonly string[] SupportedActions = ["invoke", "expand", "collapse", "set-value", "keys", "click", "click-point", "ctrl-hover", "hover-point", "hover-path"];
 
     private readonly IWinAppClient _client;
     private readonly SessionStore _store;
@@ -171,7 +172,7 @@ internal sealed partial class DoService
         {
             throw new WinAppLlmException(
                 "input_not_allowed",
-                $"Action '{plan.Action}' synthesizes real {(plan.Action == "keys" ? "keyboard" : "mouse")} input and was refused.",
+                $"Action '{plan.Action}' synthesizes real {(plan.Action switch { "keys" => "keyboard", "ctrl-hover" or "hover-path" => "keyboard and mouse", _ => "mouse" })} input and was refused.",
                 "Obtain the user's approval, then rerun with --allow-input.",
                 2);
         }
@@ -238,7 +239,19 @@ internal sealed partial class DoService
         using var expectedExit = expectations.Any(expectation => expectation.Kind == ExpectationKind.ProcessExit)
             ? TargetValidator.OpenPinnedProcess(session)
             : null;
-        var delivered = await DeliverAsync(session, plan, target, scopedInvoke, container?.AutomationId, cancellationToken).ConfigureAwait(false);
+        var preview = plan.Action == "ctrl-hover"
+            ? Path.Combine(_store.GetEvidenceDirectory(session), $"preview-{before.Number}-{Guid.NewGuid():N}.png")
+            : null;
+        cancellationToken.ThrowIfCancellationRequested();
+        var delivered = await DeliverAsync(session, plan, target, scopedInvoke, container?.AutomationId, preview, cancellationToken).ConfigureAwait(false);
+        if (preview is not null && (!File.Exists(preview) || new FileInfo(preview).Length == 0))
+        {
+            preview = null;
+            if (delivered.Ok)
+            {
+                delivered = delivered with { Ok = false, Code = "preview_missing", Message = "The pointer may have moved but the preview is missing." };
+            }
+        }
 
         var waitedMs = 0;
         DoSettleResult? settle = null;
@@ -281,7 +294,7 @@ internal sealed partial class DoService
             Expect = expect,
             Settle = settle,
             Paused = paused,
-            Evidence = new DoEvidence(beforeShot, afterShot),
+            Evidence = new DoEvidence(beforeShot, afterShot, preview),
             Warnings = warnings,
             ExitCode = exitCode,
         };
@@ -299,6 +312,7 @@ internal sealed partial class DoService
                 point = plan.Point?.ToString(),
                 path = plan.Path is null ? null : string.Join(" ", plan.Path),
                 heldKey = plan.HeldKey,
+                preview,
                 before = before.Number,
                 after = after.Number,
                 deliveredOk = delivered.Ok,
@@ -342,6 +356,8 @@ internal sealed partial class DoService
         {
             "expand" or "collapse" => ("invoke", new[] { "--action" }),
             "hover-path" => ("hover", new[] { "--path", "--hold-key" }),
+            "ctrl-hover" => ("hover", new[] { "--at", "--ctrl-preview" }),
+            "click-point" when plan.HoldShift => ("click", new[] { "--at", "--shift" }),
             "hover-point" => ("hover", new[] { "--at" }),
             "click-point" when plan.RightClick => ("click", new[] { "--at", "--right" }),
             _ => ("click", new[] { "--at" }),
@@ -371,7 +387,7 @@ internal sealed partial class DoService
             plan.Action switch
             {
                 "expand" or "collapse" => "Upgrade Microsoft.WinAppCli to 0.7.0 or newer, then run winapp-llm doctor.",
-                "click-point" when !plan.RightClick => "Upgrade Microsoft.WinAppCli to 0.8.0 or newer, then run winapp-llm doctor.",
+                "click-point" when !plan.HoldShift && !plan.RightClick => "Upgrade Microsoft.WinAppCli to 0.8.0 or newer, then run winapp-llm doctor.",
                 _ => $"Install a winapp build supporting ui {command} {string.Join(" ", required)}, then run winapp-llm doctor.",
             },
             2);
@@ -594,13 +610,16 @@ internal sealed partial class DoService
         DoTarget target,
         ElementSnapshot? scopedInvoke,
         string? containerId,
+        string? preview,
         CancellationToken cancellationToken)
     {
         // A held-key gesture must finish in the child process even if this request is
         // cancelled: WinAppClient otherwise kills the child and skips its key-up cleanup.
-        var deliveryToken = plan.Action == "hover-path" ? CancellationToken.None : cancellationToken;
+        var deliveryToken = plan.HoldShift || plan.Action is "hover-path" or "ctrl-hover"
+            ? CancellationToken.None
+            : cancellationToken;
         IReadOnlyList<string> arguments = scopedInvoke is null
-            ? plan.BuildArguments(target.Hwnd)
+            ? plan.BuildArguments(target.Hwnd, preview)
             : ["ui", "invoke", scopedInvoke.Ref, "-w", target.Hwnd.ToString(CultureInfo.InvariantCulture),
                 "--type", scopedInvoke.Type, "--action", "invoke", "--json"];
         if (containerId is not null)
@@ -984,7 +1003,7 @@ internal sealed partial class DoService
     private static partial Regex RuntimeSelector();
 
     /// <summary>Validated action, its safety tier, and the upstream argument shape.</summary>
-    private sealed record ActionPlan(string Action, string? Ref, string? Value, string Via, int Tier, ScreenPoint? Point, IReadOnlyList<ScreenPoint>? Path, string? HeldKey, bool RightClick)
+    private sealed record ActionPlan(string Action, string? Ref, string? Value, string Via, int Tier, ScreenPoint? Point, IReadOnlyList<ScreenPoint>? Path, string? HeldKey, bool RightClick, bool HoldShift)
     {
         public static ActionPlan Create(DoRequest request)
         {
@@ -994,11 +1013,11 @@ internal sealed partial class DoService
                 throw new WinAppLlmException(
                     "invalid_action",
                     $"Action '{request.Action}' is not supported.",
-                    "Use invoke, expand, collapse, set-value, keys, click, click-point, hover-point, or hover-path.",
+                    "Use invoke, expand, collapse, set-value, keys, click, click-point, ctrl-hover, hover-point, or hover-path.",
                     2);
             }
 
-            if (request.WindowHwnd is { } hwnd && (hwnd <= 0 || action is not ("invoke" or "click-point" or "hover-point" or "hover-path")))
+            if (request.WindowHwnd is { } hwnd && (hwnd <= 0 || action is not ("invoke" or "click-point" or "ctrl-hover" or "hover-point" or "hover-path")))
             {
                 throw new WinAppLlmException(
                     "invalid_option",
@@ -1022,19 +1041,29 @@ internal sealed partial class DoService
                 throw Missing(action, "a target ref");
             }
 
-            if (action is "set-value" or "keys" or "click-point" or "hover-point" or "hover-path" && request.Value is null)
+            if (action is "set-value" or "keys" or "click-point" or "ctrl-hover" or "hover-point" or "hover-path" && request.Value is null)
             {
                 throw Missing(action, action switch
                 {
                     "keys" => "the keys to send",
-                    "click-point" or "hover-point" => "a screen point",
+                    "click-point" or "ctrl-hover" or "hover-point" => "a screen point",
                     "hover-path" => "a path",
                     _ => "a value",
                 });
             }
 
+            if (request.HoldShift && request.RightClick)
+            {
+                throw new WinAppLlmException("invalid_option", "--shift requires a left click. Remove --right.", null, 2);
+            }
+
+            if (request.HoldShift && action != "click-point")
+            {
+                throw new WinAppLlmException("invalid_option", "--shift applies only to click-point.", null, 2);
+            }
+
             ScreenPoint? point = null;
-            if (action is "click-point" or "hover-point")
+            if (action is "click-point" or "ctrl-hover" or "hover-point")
             {
                 if (!ScreenPoint.TryParse(request.Value, out var parsed))
                 {
@@ -1076,11 +1105,11 @@ internal sealed partial class DoService
                 throw new WinAppLlmException("invalid_via", $"Transport '{request.Via}' is not supported.", "Use post-message or send-input.", 2);
             }
 
-            var tier = action is "click" or "click-point" or "hover-point" or "hover-path" || (action == "keys" && via == "send-input") ? 2 : 1;
-            return new ActionPlan(action, string.IsNullOrWhiteSpace(request.Ref) ? null : request.Ref.Trim(), request.Value, via, tier, point, path, request.HeldKey, request.RightClick);
+            var tier = action is "click" or "click-point" or "ctrl-hover" or "hover-point" or "hover-path" || (action == "keys" && via == "send-input") ? 2 : 1;
+            return new ActionPlan(action, string.IsNullOrWhiteSpace(request.Ref) ? null : request.Ref.Trim(), request.Value, via, tier, point, path, request.HeldKey, request.RightClick, request.HoldShift);
         }
 
-        public IReadOnlyList<string> BuildArguments(long hwnd)
+        public IReadOnlyList<string> BuildArguments(long hwnd, string? preview)
         {
             var window = hwnd.ToString(CultureInfo.InvariantCulture);
             switch (Action)
@@ -1095,9 +1124,13 @@ internal sealed partial class DoService
                     return ["ui", "click", Ref!, "-w", window, "--json"];
                 case "click-point":
                     // Upstream rejects a selector together with --at; the ref only scoped the checks above.
-                    return RightClick
-                        ? ["ui", "click", "--at", Point!.Value.ToString(), "--right", "-w", window, "--json"]
-                        : ["ui", "click", "--at", Point!.Value.ToString(), "-w", window, "--json"];
+                    return HoldShift
+                        ? ["ui", "click", "--at", Point!.Value.ToString(), "--shift", "-w", window, "--json"]
+                        : RightClick
+                            ? ["ui", "click", "--at", Point!.Value.ToString(), "--right", "-w", window, "--json"]
+                            : ["ui", "click", "--at", Point!.Value.ToString(), "-w", window, "--json"];
+                case "ctrl-hover":
+                    return ["ui", "hover", "--at", Point!.Value.ToString(), "-w", window, "--ctrl-preview", preview!, "--json"];
                 case "hover-point":
                     return ["ui", "hover", "--at", Point!.Value.ToString(), "-w", window, "--json"];
                 case "hover-path":
@@ -1124,7 +1157,9 @@ internal sealed partial class DoService
             "invoke" or "expand" or "collapse" => $"uia:{pattern ?? Action}",
             "set-value" => "uia:set-value",
             "click" => "mouse:click",
+            "click-point" when HoldShift => "mouse:click-point:shift",
             "click-point" => RightClick ? "mouse:click-point:right" : "mouse:click-point",
+            "ctrl-hover" => "mouse:ctrl-hover",
             "hover-point" => "mouse:hover-point",
             "hover-path" => "mouse:hover-path",
             _ => $"keys:{Via}",

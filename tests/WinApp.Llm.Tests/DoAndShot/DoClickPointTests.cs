@@ -92,12 +92,14 @@ public sealed class DoClickPointTests
         Assert.Empty(moved.Client.CallsTo("hover"));
     }
 
-    [Fact]
-    public async Task WithoutAllowInput_IsRefusedBeforeAnyUpstreamCall()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WithoutAllowInput_IsRefusedBeforeAnyUpstreamCall(bool holdShift)
     {
         using var host = HostWithCanvas();
 
-        var exception = await RefusedAsync(host, ClickPoint(InsidePoint, allowInput: false));
+        var exception = await RefusedAsync(host, ClickPoint(InsidePoint, allowInput: false) with { HoldShift = holdShift });
 
         Assert.Equal("input_not_allowed", exception.Code);
         Assert.Contains("mouse", exception.Message, StringComparison.Ordinal);
@@ -123,6 +125,50 @@ public sealed class DoClickPointTests
             Assert.Equal(["ui", "--cli-schema"], Assert.Single(host.Client.Calls));
             Assert.Equal(1, host.Session.NextSnapshotNumber);
         }
+    }
+
+    [Fact]
+    public async Task ShiftClick_WithoutUpstreamSupport_RefusesBeforeAnySnapshot()
+    {
+        using var host = HostWithCanvas();
+
+        var exception = await RefusedAsync(host, ClickPoint(InsidePoint) with { HoldShift = true });
+
+        Assert.Equal("upstream_unsupported", exception.Code);
+        Assert.Contains("--shift", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(["ui", "--cli-schema"], Assert.Single(host.Client.Calls));
+        Assert.Equal(1, host.Session.NextSnapshotNumber);
+    }
+
+    [Fact]
+    public async Task ShiftClick_PassesOneModifiedClickThroughTheDoPipeline()
+    {
+        using var host = HostWithCanvas();
+        host.Client.On("--cli-schema", _ => ScriptedWinAppClient.Ok(
+            """{"schemaVersion":"1.0","subcommands":{"click":{"options":{"--at":{},"--shift":{}}}}}"""));
+        host.Client.On("click", _ => ClickOk(DoTestHost.MainHwnd));
+
+        using var cancellation = new CancellationTokenSource();
+        var result = await host.Do.RunAsync(
+            host.Session, ClickPoint(InsidePoint) with { HoldShift = true }, cancellation.Token);
+        Assert.False(Assert.Single(host.Client.Tokens, call => call.Verb == "click").Token.CanBeCanceled);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal("mouse:click-point:shift", result.Delivered.Via);
+        Assert.Equal(
+            ["ui", "click", "--at", InsidePoint, "--shift", "-w", DoTestHost.MainHwnd.ToString(), "--json"],
+            Assert.Single(host.Client.CallsTo("click")));
+        Assert.Empty(host.Client.CallsTo("send-keys"));
+        Assert.Contains("\"via\":\"mouse:click-point:shift\"", Assert.Single(host.LogLines()), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ShiftAndRightClickAreRejectedBeforeAnyUpstreamCall()
+    {
+        using var host = HostWithCanvas();
+        var request = ClickPoint(InsidePoint) with { HoldShift = true, RightClick = true };
+        Assert.Equal("invalid_option", (await RefusedAsync(host, request)).Code);
+        Assert.Empty(host.Client.Calls);
     }
 
     [Fact]
@@ -476,6 +522,66 @@ public sealed class DoClickPointTests
 
         Assert.Equal("target_changed", exception.Code);
         Assert.Empty(host.Client.CallsTo("click"));
+    }
+
+    [Fact]
+    public async Task CtrlHover_RequiresApprovalAndPreviewSupportBeforeSnapshot()
+    {
+        using var host = HostWithCanvas();
+        var request = new DoRequest("ctrl-hover", Canvas, InsidePoint, [], AllowInput: false);
+        Assert.Equal("input_not_allowed", (await RefusedAsync(host, request)).Code);
+        Assert.Empty(host.Client.Calls);
+        host.Client.On("--cli-schema", _ => ScriptedWinAppClient.Ok(
+            """{"subcommands":{"hover":{"options":{"--at":{}}}}}"""));
+        Assert.Equal("upstream_unsupported", (await RefusedAsync(host, request with { AllowInput = true })).Code);
+        Assert.Equal(["ui", "--cli-schema"], Assert.Single(host.Client.Calls));
+    }
+
+    [Fact]
+    public async Task CtrlHover_RefusesPointOutsideElement()
+    {
+        using var host = HostWithPreview();
+        var request = new DoRequest("ctrl-hover", Canvas, "150,210", [], AllowInput: true);
+        Assert.Equal("point_out_of_bounds", (await RefusedAsync(host, request)).Code);
+        Assert.Empty(host.Client.CallsTo("hover"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CtrlHover_CapturesOneGestureOnPinnedWindowAndRequiresEvidence(bool captured)
+    {
+        using var host = HostWithPreview();
+        host.Client.On("hover", args =>
+        {
+            if (captured)
+            {
+                File.WriteAllBytes(ScriptedWinAppClient.OptionValue(args, "--ctrl-preview"), [137, 80, 78, 71]);
+            }
+            return ScriptedWinAppClient.Ok("""{"x":110,"y":210}""");
+        });
+        using var cancellation = new CancellationTokenSource();
+        var result = await host.Do.RunAsync(host.Session,
+            new DoRequest("ctrl-hover", Canvas, InsidePoint, [], AllowInput: true), cancellation.Token);
+        Assert.False(Assert.Single(host.Client.Tokens, call => call.Verb == "hover").Token.CanBeCanceled);
+        var call = Assert.Single(host.Client.CallsTo("hover"));
+        Assert.Equal(DoTestHost.MainHwnd, ScriptedWinAppClient.HwndOf(call));
+        Assert.Equal(InsidePoint, ScriptedWinAppClient.OptionValue(call, "--at"));
+        Assert.Empty(host.Client.CallsTo("click"));
+        Assert.Empty(host.Client.CallsTo("send-keys"));
+        Assert.Equal("T2", result.Tier);
+        Assert.Equal(captured, result.Delivered.Ok);
+        Assert.Equal(captured, File.Exists(result.Evidence.Preview));
+        Assert.Equal(captured ? null : "preview_missing", result.Delivered.Code);
+        Assert.True(result.After.Snap > result.Before.Snap);
+    }
+
+    private static DoTestHost HostWithPreview()
+    {
+        var host = HostWithCanvas();
+        host.Client.On("--cli-schema", _ => ScriptedWinAppClient.Ok(
+            """{"subcommands":{"hover":{"options":{"--at":{},"--ctrl-preview":{}}}}}"""));
+        return host;
     }
 
     private static DoTestHost HostWithCanvas(string? canvas = null)

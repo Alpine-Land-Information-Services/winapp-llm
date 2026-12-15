@@ -63,12 +63,18 @@ internal static class CliApplication
 
         var open = new Command("open", "Pin a running process and its main HWND.");
         var pid = new Option<int>("--pid") { Description = "Running process ID to pin.", Required = true };
+        var titlePrefix = new Option<string?>("--title-prefix")
+        {
+            Description = "Require the window title to start with this text (case-insensitive).",
+        };
         open.Options.Add(pid);
+        open.Options.Add(titlePrefix);
         open.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
             "session.open",
             async () =>
             {
-                var session = await runtime.Sessions.OpenByPidAsync(parseResult.GetValue(pid), cancellationToken).ConfigureAwait(false);
+                var session = await runtime.Sessions.OpenByPidAsync(
+                    parseResult.GetValue(pid), cancellationToken, parseResult.GetValue(titlePrefix)).ConfigureAwait(false);
                 return SessionFields(session);
             }).ConfigureAwait(false));
         command.Subcommands.Add(open);
@@ -88,6 +94,34 @@ internal static class CliApplication
                 return fields;
             }).ConfigureAwait(false));
         command.Subcommands.Add(show);
+
+        var windows = new Command("windows", "List the pinned window and its owned dialogs without reading UI elements.");
+        var windowsSession = SessionOption();
+        windows.Options.Add(windowsSession);
+        windows.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "session.windows",
+            async () =>
+            {
+                var session = await LoadSessionAsync(runtime.Store, parseResult.GetValue(windowsSession), cancellationToken).ConfigureAwait(false);
+                var result = await runtime.WindowInput.ListAsync(session, cancellationToken).ConfigureAwait(false);
+                return new Dictionary<string, object?> { ["session"] = session.Id, ["windows"] = result.Take(16), ["total"] = result.Count };
+            }).ConfigureAwait(false));
+        command.Subcommands.Add(windows);
+
+        var activate = new Command("activate", "Bring an explicit session window forward without sending input or querying UI Automation.");
+        var activateSession = SessionOption();
+        var activateWindow = new Option<long>("--window") { Description = "Visible session HWND to activate.", Required = true };
+        activate.Options.Add(activateSession);
+        activate.Options.Add(activateWindow);
+        activate.SetAction(async (parseResult, cancellationToken) => await ExecuteAsync(runtime.Store,
+            "session.activate",
+            async () =>
+            {
+                var session = await LoadSessionAsync(runtime.Store, parseResult.GetValue(activateSession), cancellationToken).ConfigureAwait(false);
+                var target = await runtime.WindowInput.ActivateAsync(session, parseResult.GetValue(activateWindow), cancellationToken).ConfigureAwait(false);
+                return new Dictionary<string, object?> { ["session"] = session.Id, ["window"] = target };
+            }).ConfigureAwait(false));
+        command.Subcommands.Add(activate);
 
         var log = new Command("log", "Return the path to the bounded NDJSON evidence trail.");
         var logSession = SessionOption();
@@ -286,8 +320,62 @@ internal static class CliApplication
         command.Subcommands.Add(BuildDoAction(runtime, "keys", "Send keys to the focused or selected element.", requiresRef: false, valueName: "keys"));
         command.Subcommands.Add(BuildDoAction(runtime, "click", "Click one element with real mouse input.", requiresRef: true, valueName: null));
         command.Subcommands.Add(BuildDoAction(runtime, "click-point", "Click one screen point inside an element with real mouse input, e.g. on a custom-drawn canvas.", requiresRef: true, valueName: "point"));
+        command.Subcommands.Add(BuildDoAction(runtime, "ctrl-hover", "Move inside an element with Ctrl held and capture a preview before release. Uses real keyboard and mouse input.", requiresRef: true, valueName: "point"));
         command.Subcommands.Add(BuildDoAction(runtime, "hover-point", "Move the pointer to a screen point inside an element.", requiresRef: true, valueName: "point"));
         command.Subcommands.Add(BuildDoAction(runtime, "hover-path", "Move across points while holding a key.", requiresRef: true, valueName: "path"));
+        command.Subcommands.Add(BuildWindowInput(runtime, click: true));
+        command.Subcommands.Add(BuildWindowInput(runtime, click: false));
+        return command;
+    }
+
+    private static Command BuildWindowInput(Runtime runtime, bool click)
+    {
+        string name = click ? "window-click" : "window-keys";
+        var command = new Command(name, "Use real input and capture window evidence without inspecting element properties.");
+        var value = new Argument<string>(click ? "point" : "keys")
+        {
+            Description = click ? "Physical pixel x,y relative to the target window." : "Keys to send to the target window.",
+        };
+        var sessionOption = SessionOption();
+        var hwnd = new Option<long?>("--window") { Description = "An owned dialog HWND. Defaults to the main window." };
+        var allowInput = new Option<bool>("--allow-input") { Description = "Assert explicit user approval for real input." };
+        var shift = new Option<bool>("--shift") { Description = "Hold Shift during the click." };
+        var settle = new Option<int>("--settle-ms") { DefaultValueFactory = _ => 500, Description = "Delay before the after capture." };
+        var expect = new Option<string?>("--expect-window") { Description = "Require a window with this exact title after delivery." };
+        command.Arguments.Add(value);
+        command.Options.Add(sessionOption);
+        command.Options.Add(hwnd);
+        command.Options.Add(allowInput);
+        command.Options.Add(settle);
+        command.Options.Add(expect);
+        if (click)
+        {
+            command.Options.Add(shift);
+        }
+
+        command.SetAction(async (parseResult, cancellationToken) =>
+        {
+            try
+            {
+                var session = await LoadSessionAsync(runtime.Store, parseResult.GetValue(sessionOption), cancellationToken).ConfigureAwait(false);
+                var result = await runtime.WindowInput.RunAsync(session, new WindowInputRequest(
+                    parseResult.GetRequiredValue(value), parseResult.GetValue(hwnd), click,
+                    click && parseResult.GetValue(shift), parseResult.GetValue(allowInput),
+                    parseResult.GetValue(settle), parseResult.GetValue(expect)), cancellationToken).ConfigureAwait(false);
+                CliJson.WriteResult("do", result.Ok, new Dictionary<string, object?>
+                {
+                    ["session"] = session.Id, ["action"] = name, ["targetHwnd"] = result.Hwnd,
+                    ["beforeShot"] = result.Before, ["afterShot"] = result.After,
+                    ["opened"] = result.Opened, ["closed"] = result.Closed,
+                    ["expectedWindowPresent"] = result.ExpectedWindowPresent,
+                });
+                return result.Ok ? 0 : 1;
+            }
+            catch (WinAppLlmException exception)
+            {
+                return CliJson.WriteError("do", exception);
+            }
+        });
         return command;
     }
 
@@ -319,7 +407,7 @@ internal static class CliApplication
                 Description = action switch
                 {
                     "keys" => "Keys or text to send.",
-                    "click-point" or "hover-point" => "Screen point x,y in physical pixels (as in BoundingRectangle); must lie inside the ref's bounds.",
+                    "click-point" or "ctrl-hover" or "hover-point" => "Screen point x,y in physical pixels (as in BoundingRectangle); must lie inside the ref's bounds.",
                     _ => "Value to set.",
                 },
             };
@@ -330,7 +418,7 @@ internal static class CliApplication
         if (action == "hover-path") command.Options.Add(heldKey);
         var rightClick = new Option<bool>("--right") { Description = "Send a right click at the validated point." };
         if (action == "click-point") command.Options.Add(rightClick);
-        var supportsWindow = action is "invoke" or "click-point" or "hover-point" or "hover-path";
+        var supportsWindow = action is "invoke" or "click-point" or "ctrl-hover" or "hover-point" or "hover-path";
         var window = new Option<long?>("--window") { Description = "Resolve the ref only in this HWND from find or snap." };
         if (supportsWindow) command.Options.Add(window);
         var container = new Option<string?>("--in")
@@ -345,6 +433,12 @@ internal static class CliApplication
             Description = "One clause per --expect; repeat for more, all must hold. Forms: appears:<text> | appears:window:<title> | gone:<ref> | value:<ref>=<text> | toggle:<ref>=on|off|indeterminate | expand:<ref>=expanded|collapsed | exits:process",
         };
         var timeout = new Option<int>("--timeout") { Description = "Milliseconds to wait for --expect clauses; without --expect the settle wait is min(--timeout, 1500).", DefaultValueFactory = _ => 5000 };
+        var shift = new Option<bool>("--shift") { Description = "Hold Shift for the duration of the point click." };
+        if (action == "click-point")
+        {
+            command.Options.Add(shift);
+        }
+
         var allowInput = new Option<bool>("--allow-input") { Description = "Assert that the user approved real mouse or SendInput control." };
         var via = new Option<string>("--via") { Description = "Key transport: post-message or send-input.", DefaultValueFactory = _ => "post-message" };
         var max = new Option<int>("--max") { Description = "Maximum diff rows in stdout.", DefaultValueFactory = _ => 20 };
@@ -357,7 +451,7 @@ internal static class CliApplication
         command.Options.Add(sessionOption);
         command.Options.Add(expect);
         command.Options.Add(timeout);
-        var realInput = action is "click" or "click-point" or "hover-point" or "hover-path" or "keys";
+        var realInput = action is "click" or "click-point" or "ctrl-hover" or "hover-point" or "hover-path" or "keys";
         if (realInput)
         {
             command.Options.Add(allowInput);
@@ -383,7 +477,8 @@ internal static class CliApplication
                     action == "hover-path" ? parseResult.GetValue(heldKey) : null,
                     action == "click-point" && parseResult.GetValue(rightClick),
                     supportsWindow ? parseResult.GetValue(window) : null,
-                    action == "invoke" ? parseResult.GetValue(container) : null),
+                    action == "invoke" ? parseResult.GetValue(container) : null,
+                    HoldShift: action == "click-point" && parseResult.GetValue(shift)),
                 cancellationToken).ConfigureAwait(false);
         });
         return command;
@@ -401,11 +496,13 @@ internal static class CliApplication
         var window = new Option<long?>("--window") { Description = "Capture this HWND instead of the main window." };
         var screen = new Option<bool>("--screen") { Description = "Capture the screen after foregrounding the target window." };
         var output = new Option<string?>("--out") { Description = "Explicit output PNG path." };
+        var nativeWindow = new Option<bool>("--native-window") { Description = "Capture the foreground window by HWND without querying UI Automation. Requires --screen." };
         command.Arguments.Add(elementRef);
         command.Options.Add(sessionOption);
         command.Options.Add(window);
         command.Options.Add(screen);
         command.Options.Add(output);
+        command.Options.Add(nativeWindow);
         command.SetAction(async (parseResult, cancellationToken) => await ExecuteShotAsync(
             runtime,
             parseResult.GetValue(sessionOption),
@@ -413,7 +510,8 @@ internal static class CliApplication
                 parseResult.GetValue(elementRef),
                 parseResult.GetValue(window),
                 parseResult.GetValue(screen),
-                parseResult.GetValue(output)),
+                parseResult.GetValue(output),
+                parseResult.GetValue(nativeWindow)),
             cancellationToken).ConfigureAwait(false));
         return command;
     }
@@ -538,6 +636,21 @@ internal static class CliApplication
         try
         {
             var session = await LoadSessionAsync(runtime.Store, sessionId, cancellationToken).ConfigureAwait(false);
+            if (request.NativeWindow)
+            {
+                if (!request.Screen || request.Ref is not null)
+                {
+                    throw new WinAppLlmException("invalid_arguments", "--native-window requires --screen without an element ref.", null, 2);
+                }
+
+                var hwnd = request.Hwnd ?? session.MainHwnd;
+                var windows = await runtime.WindowInput.ListAsync(session, cancellationToken).ConfigureAwait(false);
+                if (!windows.Any(window => window.Hwnd == hwnd && window.Foreground))
+                {
+                    throw new WinAppLlmException("foreground_not_target", "The requested window is not a foreground window in this session.", null, 2);
+                }
+            }
+
             var result = await runtime.Shots.CaptureAsync(session, request, cancellationToken).ConfigureAwait(false);
             CliJson.WriteSuccess("shot", new Dictionary<string, object?>
             {
@@ -609,6 +722,7 @@ internal static class CliApplication
             Read = new ReadService(Client, Targets, Store);
             Shots = new ShotService(Client, Store);
             Do = new DoService(Client, Store, Snapshots, Shots);
+            WindowInput = new WindowInputService(Client, Store, Targets, Shots);
         }
 
         public IWinAppClient Client { get; }
@@ -621,5 +735,6 @@ internal static class CliApplication
         public ReadService Read { get; }
         public ShotService Shots { get; }
         public DoService Do { get; }
+        public WindowInputService WindowInput { get; }
     }
 }

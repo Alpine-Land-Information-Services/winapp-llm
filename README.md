@@ -132,7 +132,14 @@ Perform an action with a verifiable outcome:
 winapp-llm do set-value <selector> 'Draft' -s $session `
     --expect 'value:<selector>=Draft'
 winapp-llm do invoke <button-selector> -s $session --expect 'appears:Saved'
+winapp-llm do expand <combo-selector> -s $session --expect 'appears:Choice'
+winapp-llm do collapse <combo-selector> -s $session
+winapp-llm do invoke <close-selector> -s $session --expect 'exits:process'
 ```
+
+Expand and collapse verify the control state and require winapp 0.7.0 or
+newer. Use `exits:process` when the intended outcome is for the pinned
+application to quit.
 
 Prefer `--expect` whenever the intended result is known. Without it, `do` must
 take at least two additional scoped snapshots to detect a stable UI state.

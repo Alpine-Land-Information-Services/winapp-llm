@@ -9,6 +9,8 @@ internal enum ExpectationKind
     Gone,
     Value,
     Toggle,
+    Expand,
+    ProcessExit,
 }
 
 /// <summary>
@@ -19,7 +21,8 @@ internal readonly record struct ExpectationOutcome(bool Met, bool RefStale, stri
 
 /// <summary>
 /// One <c>--expect</c> clause: <c>appears:&lt;text&gt;</c>, <c>appears:window:&lt;title&gt;</c>,
-/// <c>gone:&lt;ref&gt;</c>, <c>value:&lt;ref&gt;=&lt;value&gt;</c>, <c>toggle:&lt;ref&gt;=on|off|indeterminate</c>.
+/// <c>gone:&lt;ref&gt;</c>, <c>value:&lt;ref&gt;=&lt;value&gt;</c>, <c>toggle:&lt;ref&gt;=on|off|indeterminate</c>,
+/// <c>expand:&lt;ref&gt;=expanded|collapsed</c>, or <c>exits:process</c>.
 /// Final truth is always evaluated against a snapshot; <see cref="ProbeArguments"/> only drives waiting.
 /// </summary>
 internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text, string? Ref, string? Value)
@@ -48,6 +51,9 @@ internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text
             "gone" => new Expectation(ExpectationKind.Gone, clause, body, body, null),
             "value" => ParseAssignment(clause, body, ExpectationKind.Value),
             "toggle" => ParseAssignment(clause, body, ExpectationKind.Toggle),
+            "expand" => ParseAssignment(clause, body, ExpectationKind.Expand),
+            "exits" when string.Equals(body, "process", StringComparison.OrdinalIgnoreCase) =>
+                new Expectation(ExpectationKind.ProcessExit, clause, body, null, null),
             _ => throw Invalid(clause),
         };
     }
@@ -65,14 +71,17 @@ internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text
                 return !snapshot.ElementsByRef.ContainsKey(Ref!);
             case ExpectationKind.Value:
             case ExpectationKind.Toggle:
+            case ExpectationKind.Expand:
                 return snapshot.ElementsByRef.TryGetValue(Ref!, out var element) && Matches(element);
+            case ExpectationKind.ProcessExit:
+                return snapshot.ProcessExited;
             default:
                 return false;
         }
     }
 
     /// <summary>
-    /// Final truth against the after snapshot. <c>value:</c> and <c>toggle:</c> are bound to the element the ref
+    /// Final truth against the after snapshot. <c>value:</c>, <c>toggle:</c>, and <c>expand:</c> are bound to the element the ref
     /// addressed in the before snapshot: the exact ref wins when it still exists; when the control was re-created
     /// the bound element is re-resolved by its unique (hwnd, structuralKey). An ambiguous or missing structural
     /// match stays unmet. Other kinds are never re-resolved.
@@ -81,7 +90,7 @@ internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text
     {
         ArgumentNullException.ThrowIfNull(before);
         ArgumentNullException.ThrowIfNull(after);
-        if (Kind is not (ExpectationKind.Value or ExpectationKind.Toggle) || after.ElementsByRef.ContainsKey(Ref!))
+        if (Kind is not (ExpectationKind.Value or ExpectationKind.Toggle or ExpectationKind.Expand) || after.ElementsByRef.ContainsKey(Ref!))
         {
             return new ExpectationOutcome(IsMet(after), RefStale: false);
         }
@@ -103,6 +112,7 @@ internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text
             ExpectationKind.Gone => ["ui", "wait-for", Ref!, "--gone", "-w", window, "-t", timeout, "--json"],
             ExpectationKind.Value => ["ui", "wait-for", Ref!, "--value", Value!, "-w", window, "-t", timeout, "--json"],
             ExpectationKind.Toggle => ["ui", "wait-for", Ref!, "-p", "ToggleState", "--value", Value!, "-w", window, "-t", timeout, "--json"],
+            ExpectationKind.Expand => ["ui", "wait-for", Ref!, "-p", "ExpandCollapseState", "--value", Value!, "-w", window, "-t", timeout, "--json"],
             _ => null,
         };
     }
@@ -135,14 +145,16 @@ internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text
             return new Expectation(kind, clause, elementRef, elementRef, value);
         }
 
-        var toggle = value.Trim().ToLowerInvariant() switch
+        var state = (kind, value.Trim().ToLowerInvariant()) switch
         {
-            "on" => "On",
-            "off" => "Off",
-            "indeterminate" => "Indeterminate",
+            (ExpectationKind.Toggle, "on") => "On",
+            (ExpectationKind.Toggle, "off") => "Off",
+            (ExpectationKind.Toggle, "indeterminate") => "Indeterminate",
+            (ExpectationKind.Expand, "expanded") => "Expanded",
+            (ExpectationKind.Expand, "collapsed") => "Collapsed",
             _ => throw Invalid(clause),
         };
-        return new Expectation(kind, clause, elementRef, elementRef, toggle);
+        return new Expectation(kind, clause, elementRef, elementRef, state);
     }
 
     private ElementSnapshot? ResolveByStructure(SnapshotDocument before, SnapshotDocument after)
@@ -176,6 +188,7 @@ internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text
     {
         ExpectationKind.Value => string.Equals(element.Value?.Trim(), Value!.Trim(), StringComparison.Ordinal),
         ExpectationKind.Toggle => string.Equals(element.ToggleState, Value, StringComparison.OrdinalIgnoreCase),
+        ExpectationKind.Expand => string.Equals(element.ExpandState, Value, StringComparison.OrdinalIgnoreCase),
         _ => false,
     };
 
@@ -186,6 +199,6 @@ internal sealed record Expectation(ExpectationKind Kind, string Raw, string Text
         new(
             "invalid_expect",
             $"Expectation '{clause}' is not recognised.",
-            "Use appears:<text>, appears:window:<title>, gone:<ref>, value:<ref>=<value>, or toggle:<ref>=on|off|indeterminate.",
+            "Use appears:<text>, appears:window:<title>, gone:<ref>, value:<ref>=<value>, toggle:<ref>=on|off|indeterminate, expand:<ref>=expanded|collapsed, or exits:process.",
             2);
 }

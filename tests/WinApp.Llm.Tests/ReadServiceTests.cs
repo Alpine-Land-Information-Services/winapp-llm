@@ -26,6 +26,19 @@ public sealed class ReadServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadAsync_ReturnsAvailablePropertiesWhenOthersAreAbsent()
+    {
+        var host = await CreateHostAsync(searchMatches: []);
+
+        var result = await host.Service.ReadAsync(
+            host.Session, "btn-save-new", ["IsInvokePatternAvailable", "isenabled"], text: false, CancellationToken.None);
+
+        Assert.Equal("True", result.Data.GetProperty("IsEnabled").GetString());
+        Assert.Equal(["IsInvokePatternAvailable"], result.UnavailableProperties);
+        Assert.DoesNotContain(host.Client.Calls, arguments => arguments[1] == "search");
+    }
+
+    [Fact]
     public async Task ReadAsync_RebindsOneStaleRefThroughTheLatestSnapshotAndFreshSearch()
     {
         var host = await CreateHostAsync(searchMatches: [Match("btn-save-new")]);

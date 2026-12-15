@@ -39,6 +39,31 @@ public sealed class ShotServiceTests
         Assert.Equal(DoTestHost.PopupHwnd, result.Hwnd);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Capture_ByAutomationId_UsesSnapshotTypeWhenSupported(bool supportsType)
+    {
+        using var host = new DoTestHost();
+        host.Trees[DoTestHost.MainHwnd] = "[" + string.Join(',',
+            DoTestHost.Element("ComboBox", "Canvas scale", "cmb-canvas-scale-abcd"),
+            DoTestHost.Element("Pane", "", "Canvas", automationId: "Canvas")) + "]";
+        host.Client.On("--cli-schema", _ => ScriptedWinAppClient.Ok(supportsType
+            ? """{"subcommands":{"screenshot":{"options":{"--type":{}}}}}"""
+            : """{"subcommands":{"screenshot":{"options":{}}}}"""));
+        await host.SnapAsync();
+
+        var shot = await host.Shots.CaptureAsync(host.Session, new ShotRequest(Ref: "Canvas"), CancellationToken.None);
+
+        var call = Assert.Single(host.Client.CallsTo("screenshot"));
+        Assert.Equal("Canvas", shot.Ref);
+        Assert.Equal(supportsType, call.Contains("--type"));
+        if (supportsType)
+        {
+            Assert.Equal("Pane", ScriptedWinAppClient.OptionValue(call, "--type"));
+        }
+    }
+
     [Fact]
     public async Task Capture_Screen_UsesCaptureScreen_AndReportsForegroundChange()
     {

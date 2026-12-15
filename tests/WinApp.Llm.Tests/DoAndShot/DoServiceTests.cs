@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using WinApp.Llm.Core;
 using Xunit;
 
@@ -92,6 +93,137 @@ public sealed class DoServiceTests
         Assert.Contains("\"command\":\"do\"", line);
         Assert.Contains("\"exitCode\":0", line);
         Assert.DoesNotContain("children", line);
+    }
+
+    [Fact]
+    public async Task ScopedInvoke_ByExactName_UsesTheCurrentPopupRefAndRequiresInvokePattern()
+    {
+        using var host = new DoTestHost();
+        host.OpenPopup("", "[" + DoTestHost.Element("Button", "Save", "btn-old-save-aaaa", invokable: true) + "]");
+        var popupTree = "[" + string.Join(',',
+            DoTestHost.Element("Button", "Save", "btn-popup-save-bbbb", invokable: true),
+            DoTestHost.Element("Button", "Save As", "btn-popup-save-as-cccc", invokable: true)) + "]";
+        host.Client.On("screenshot", _ =>
+        {
+            host.Trees[DoTestHost.PopupHwnd] = popupTree;
+            return ScriptedWinAppClient.Error("test_screenshot_failed", "The popup provider regenerated its selector.");
+        });
+        host.Client.On("invoke", _ => ScriptedWinAppClient.Ok(InvokeJson));
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "Save", null, [], WindowHwnd: DoTestHost.PopupHwnd), CancellationToken.None);
+
+        Assert.True(result.Delivered.Ok);
+        Assert.Equal("T1", result.Tier);
+        Assert.Equal(new DoTarget("btn-popup-save-bbbb", "Button", "Save", DoTestHost.PopupHwnd), result.Target);
+        Assert.Equal(
+            ["ui", "invoke", "btn-popup-save-bbbb", "-w", DoTestHost.PopupHwnd.ToString(), "--type", "Button", "--action", "invoke", "--json"],
+            Assert.Single(host.Client.CallsTo("invoke")));
+        Assert.Empty(host.Client.CallsTo("click"));
+    }
+
+    [Theory]
+    [InlineData("Save As", false, 1, "element_not_found")]
+    [InlineData("Save", false, 1, "target_not_invokable")]
+    [InlineData("Save", true, 2, "ref_ambiguous")]
+    public async Task ScopedInvoke_RefusesMissingAmbiguousOrUnavailableCommands(
+        string name, bool invokable, int matches, string expectedCode)
+    {
+        using var host = new DoTestHost();
+        var element = DoTestHost.Element("Button", name, "btn-popup-save-bbbb", invokable: invokable);
+        host.OpenPopup("", "[" + string.Join(',', Enumerable.Repeat(element, matches)) + "]");
+
+        var exception = await Assert.ThrowsAsync<WinAppLlmException>(() => host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "Save", null, [], WindowHwnd: DoTestHost.PopupHwnd), CancellationToken.None));
+
+        Assert.Equal(expectedCode, exception.Code);
+        Assert.Equal(2, exception.ExitCode);
+        Assert.Empty(host.Client.CallsTo("invoke"));
+    }
+
+    [Fact]
+    public async Task ContainerScopedInvoke_RecreatedToolbar_UsesRuntimeSelectorOnlyInsideContainer()
+    {
+        using var host = new DoTestHost();
+        host.Trees[DoTestHost.MainHwnd] = ContainerTree("Group1", "Link1");
+        host.Client.On("screenshot", _ =>
+        {
+            host.Trees[DoTestHost.MainHwnd] = ContainerTree("Group2", "Link2");
+            return ScriptedWinAppClient.Error("test_screenshot_failed", "Toolbar recreated.");
+        });
+        var match = DoTestHost.Element("Button", "Save", "btn-link2-aabb", automationId: "Link2", invokable: true);
+        host.Client.On("search", _ => ScriptedWinAppClient.Ok($$"""{"matches":[{{match}}],"hasMore":false}"""));
+        host.Client.On("invoke", _ => ScriptedWinAppClient.Ok(InvokeJson));
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "Save", null, [], WindowHwnd: DoTestHost.MainHwnd, InRef: "TestPanel"),
+            CancellationToken.None);
+
+        Assert.True(result.Delivered.Ok);
+        Assert.Equal("T1", result.Tier);
+        Assert.Equal(new DoTarget("btn-link2-aabb", "Button", "Save", DoTestHost.MainHwnd), result.Target);
+        Assert.Equal(
+            ["ui", "search", "Save", "-w", DoTestHost.MainHwnd.ToString(), "--root", "TestPanel", "--type", "Button",
+                "--max", "32", "--json"],
+            Assert.Single(host.Client.CallsTo("search")));
+        Assert.Equal(
+            ["ui", "invoke", "btn-link2-aabb", "-w", DoTestHost.MainHwnd.ToString(), "--type", "Button",
+                "--action", "invoke", "--json", "--root", "TestPanel"],
+            Assert.Single(host.Client.CallsTo("invoke")));
+        Assert.Empty(host.Client.CallsTo("click"));
+    }
+
+    [Theory]
+    [InlineData("Link1", false, false)]
+    [InlineData("btn-link1-aabb", true, false)]
+    [InlineData("btn-link1-aabb", false, true)]
+    public async Task ContainerScopedInvoke_RefusesRawOrAmbiguousSearchResults(
+        string selector, bool duplicate, bool truncated)
+    {
+        using var host = new DoTestHost();
+        host.Trees[DoTestHost.MainHwnd] = ContainerTree("Group1", "Link1");
+        var match = DoTestHost.Element("Button", "Save", selector, automationId: "Link1", invokable: true);
+        var matches = duplicate
+            ? $"{match},{DoTestHost.Element("Button", "Save", "btn-other-ccdd", x: 40, invokable: true)}"
+            : match;
+        host.Client.On("search", _ => ScriptedWinAppClient.Ok(
+            $$"""{"matches":[{{matches}}],"hasMore":{{truncated.ToString().ToLowerInvariant()}}}"""));
+
+        var error = await Assert.ThrowsAsync<WinAppLlmException>(() => host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "Save", null, [], WindowHwnd: DoTestHost.MainHwnd, InRef: "TestPanel"),
+            CancellationToken.None));
+
+        Assert.Equal("target_changed", error.Code);
+        Assert.Empty(host.Client.CallsTo("invoke"));
+    }
+
+    [Fact]
+    public async Task ContainerScopedInvoke_RecreatedCommandMoves_RefusesBeforeSearch()
+    {
+        using var host = new DoTestHost();
+        host.Trees[DoTestHost.MainHwnd] = ContainerTree("Group1", "Link1");
+        host.Client.On("screenshot", _ =>
+        {
+            host.Trees[DoTestHost.MainHwnd] = ContainerTree("Group2", "Link2", x: 20);
+            return ScriptedWinAppClient.Error("test_screenshot_failed", "Toolbar recreated.");
+        });
+
+        var error = await Assert.ThrowsAsync<WinAppLlmException>(() => host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "Save", null, [], WindowHwnd: DoTestHost.MainHwnd, InRef: "TestPanel"),
+            CancellationToken.None));
+
+        Assert.Equal("target_changed", error.Code);
+        Assert.Empty(host.Client.CallsTo("search"));
+        Assert.Empty(host.Client.CallsTo("invoke"));
+    }
+
+    private static string ContainerTree(string toolbarId, string commandId, int x = 1)
+    {
+        var command = DoTestHost.Element("Button", "Save", commandId, automationId: commandId, x: x, invokable: true);
+        var toolbar = DoTestHost.Element("ToolBar", "", toolbarId, automationId: toolbarId, children: $"[{command}]");
+        var panel = DoTestHost.Element("Custom", "", "TestPanel", automationId: "TestPanel", children: $"[{toolbar}]");
+        var outside = DoTestHost.Element("Button", "Save", "btn-outside-bbcc", invokable: true);
+        return $"[{panel},{outside}]";
     }
 
     [Fact]
@@ -267,6 +399,164 @@ public sealed class DoServiceTests
 
         Assert.Equal("confirmation_dialog", result.Paused);
         Assert.Equal(0, result.ExitCode);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UntitledMenuPausesOnlyWhenTheWindowAlsoContainsAConfirmationControl(bool includeButton)
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            var menu = DoTestHost.Element("Menu", "", "mnu-actions", children:
+                "[" + DoTestHost.Element("MenuItem", "Delete", "mnu-delete") + "]");
+            var button = includeButton
+                ? "," + DoTestHost.Element("Button", "Delete permanently", "btn-delete")
+                : "";
+            host.OpenPopup("", "[" + menu + button + "]");
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "btn-save-bbbb", null, ["appears:Delete"]),
+            CancellationToken.None);
+
+        Assert.Equal(includeButton ? "confirmation_dialog" : null, result.Paused);
+    }
+
+    [Theory]
+    [InlineData("Vendor.Editors.DeleteButtonInfo", false)]
+    [InlineData("Delete stored value permanently", true)]
+    public async Task EditorTypeMetadataDoesNotMaskDestructiveText(string label, bool shouldPause)
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            var editor = DoTestHost.Element("Edit", "Distance", "edt-distance", children:
+                "[" + DoTestHost.Element("DataItem", label, "dat-editor-action") + "]");
+            host.OpenPopup("Input coordinates", "[" + editor + "]");
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "btn-save-bbbb", null, ["appears:window:Input coordinates"]),
+            CancellationToken.None);
+
+        Assert.Equal(shouldPause ? "confirmation_dialog" : null, result.Paused);
+    }
+
+    [Fact]
+    public async Task Invoke_NewWindowWithEditorTypeName_DoesNotPause()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ =>
+        {
+            host.OpenPopup("Data options", "[" + DoTestHost.Element("DataItem", "Widgets.Editors.DeleteButtonInfo", "dat-editor") + "]");
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "btn-save-bbbb", null, ["appears:window:Data options"]), CancellationToken.None);
+
+        Assert.True(result.Expect!.Met);
+        Assert.Null(result.Paused);
+    }
+
+    [Theory]
+    [InlineData("expand", "Collapsed", "Expanded", true)]
+    [InlineData("collapse", "Expanded", "Collapsed", true)]
+    [InlineData("expand", "Collapsed", "Collapsed", false)]
+    public async Task ChangeExpansion_RequiresExactPatternAndVerifiesState(
+        string action, string before, string after, bool succeeds)
+    {
+        using var host = new DoTestHost();
+        const string element = "cmb-options";
+        static string Tree(string state) =>
+            "[" + DoTestHost.Element("ComboBox", "Options", element, expandState: state) + "]";
+        host.OpenPopup("Options dialog", Tree(before));
+        host.Client.On("invoke", _ =>
+        {
+            host.Trees[DoTestHost.PopupHwnd] = Tree(after);
+            return ScriptedWinAppClient.Ok("""{"pattern":"ExpandCollapsePattern"}""");
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest(action, element, null, [], TimeoutMs: 1), CancellationToken.None);
+
+        var invocation = Assert.Single(host.Client.CallsTo("invoke"));
+        Assert.Equal(["ui", "invoke", element, "-w", DoTestHost.PopupHwnd.ToString(), "--action", action, "--json"], invocation);
+        Assert.Equal("T1", result.Tier);
+        Assert.Equal("uia:ExpandCollapsePattern", result.Delivered.Via);
+        Assert.Equal(succeeds, result.Expect!.Met);
+        Assert.Equal(succeeds ? 0 : 1, result.ExitCode);
+        Assert.Contains(host.Client.CallsTo("wait-for"), call => call.Contains("ExpandCollapseState"));
+    }
+
+    [Fact]
+    public async Task Expand_WithoutUpstreamActionOption_RefusesBeforeAnySnapshot()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("--cli-schema", _ =>
+            ScriptedWinAppClient.Ok("""{"subcommands":{"invoke":{"options":{}}}}"""));
+
+        var exception = await Assert.ThrowsAsync<WinAppLlmException>(() => host.Do.RunAsync(
+            host.Session, new DoRequest("expand", "cmb-options", null, []), CancellationToken.None));
+
+        Assert.Equal("upstream_unsupported", exception.Code);
+        Assert.Single(host.Client.Calls);
+        Assert.Empty(host.Client.CallsTo("invoke"));
+        Assert.Equal(1, host.Session.NextSnapshotNumber);
+    }
+
+    [Fact]
+    public async Task Invoke_ExpectedProcessExit_PersistsTerminalSnapshot()
+    {
+        using var process = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c set /p wait=")
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            CreateNoWindow = true,
+        })!;
+        using var input = process.StandardInput;
+        using var host = new DoTestHost(process);
+        host.Client.On("invoke", _ =>
+        {
+            input.Close();
+            host.Windows.Clear();
+            return ScriptedWinAppClient.Ok(InvokeJson);
+        });
+
+        var result = await host.Do.RunAsync(
+            host.Session,
+            new DoRequest("invoke", "btn-save-bbbb", null, ["exits:process", "gone:btn-save-bbbb"]),
+            CancellationToken.None);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.True(result.Delivered.Ok);
+        Assert.True(result.Expect!.Met);
+        Assert.Equal(0, result.After.Windows);
+        Assert.Equal(1, result.Diff.WindowsRemoved);
+        Assert.Null(result.Evidence.After);
+        Assert.Single(host.Client.CallsTo("inspect"));
+        var after = await host.Store.LoadSnapshotAsync(host.Session, result.After.Snap, CancellationToken.None);
+        Assert.True(after.ProcessExited);
+        Assert.Equal(process.Id, after.Target.ProcessId);
+    }
+
+    [Fact]
+    public async Task Invoke_ExpectedProcessExit_RemainsUnmetWhenProcessSurvives()
+    {
+        using var host = new DoTestHost();
+        host.Client.On("invoke", _ => ScriptedWinAppClient.Ok(InvokeJson));
+
+        var result = await host.Do.RunAsync(
+            host.Session, new DoRequest("invoke", "btn-save-bbbb", null, ["exits:process"], TimeoutMs: 1), CancellationToken.None);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.True(result.Delivered.Ok);
+        Assert.Equal(["exits:process"], result.Expect!.Unmet);
+        Assert.Equal(1, result.After.Windows);
     }
 
     [Fact]

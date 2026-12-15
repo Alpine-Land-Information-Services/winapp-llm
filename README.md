@@ -53,8 +53,8 @@ installs `winapp-llm.exe` and its license under
 `%LOCALAPPDATA%\Programs\winapp-llm`, adds that directory to the user and
 current-process `PATH`, and runs `winapp-llm doctor`. If Microsoft `winapp` is
 missing or older than 0.8.0, the installer installs or upgrades it through
-WinGet, so every command including `do click-point` works afterwards. It does
-not require administrator access, npm, or a .NET installation.
+WinGet. The installer requires no administrator access, npm, or .NET installation.
+Optional gestures may require a custom upstream build.
 
 For a manual installation, download `winapp-llm-v0.3.0-win-x64.zip` from the
 [latest GitHub release](https://github.com/Alpine-Land-Information-Services/winapp-llm/releases/latest),
@@ -132,7 +132,14 @@ Perform an action with a verifiable outcome:
 winapp-llm do set-value <selector> 'Draft' -s $session `
     --expect 'value:<selector>=Draft'
 winapp-llm do invoke <button-selector> -s $session --expect 'appears:Saved'
+winapp-llm do expand <combo-selector> -s $session --expect 'appears:Choice'
+winapp-llm do collapse <combo-selector> -s $session
+winapp-llm do invoke <close-selector> -s $session --expect 'exits:process'
 ```
+
+Expand and collapse verify the control state and require winapp 0.7.0 or
+newer. Use `exits:process` when the intended outcome is for the pinned
+application to quit.
 
 Prefer `--expect` whenever the intended result is known. Without it, `do` must
 take at least two additional scoped snapshots to detect a stable UI state.
@@ -140,6 +147,17 @@ take at least two additional scoped snapshots to detect a stable UI state.
 effects: UIA ValuePattern may not raise the same KeyDown/TextChanged path as a
 user. For search, filtering, or validation scenarios, also expect the resulting
 UI state and use `keys` when actual text-input events are required.
+
+Use an explicit Windows virtual-key code for application shortcuts that
+listen for key-down or key-up events. A bare letter is parsed as text and may
+be sent as a Unicode character, depending on the keyboard layout. With the
+user's approval for real input, send C with:
+
+```powershell
+winapp-llm do keys 'vk=0x43' --via send-input -s $session --allow-input
+```
+
+Use `vk=0x59` for Y. Verify the shortcut's effect in the application.
 
 Click a chosen point inside a custom-drawn surface, such as a map or drawing
 canvas that UI Automation exposes as a single pane:
@@ -161,6 +179,58 @@ the resulting application state: bounds cannot prove which control received the
 click, and a window that moved after you read the rectangle shifts where the
 point lands. The result's `point.targetBounds` reports the rectangle the point
 was checked against.
+
+Pass `--shift` for a Shift-click with a build supporting `ui click --shift`.
+This option requires a left click and cannot be combined with `--right`.
+
+Pass `--right` to open a context menu at the chosen point:
+
+```powershell
+winapp-llm do click-point <canvas-selector> 640,480 -s $session --right --allow-input `
+    --expect 'appears:Context menu'
+```
+
+Right clicks use the same target and approval checks as left clicks and require
+the upstream `click --right` option.
+
+If an owned popup and its parent expose the same ref, pass `--window <hwnd>`
+with the popup HWND from `find` or `snap` to a point action. The ref must be
+unique inside that window. For example:
+
+```powershell
+winapp-llm do click-point <popup-ref> 640,480 --window 5151 -s $session --allow-input
+```
+
+For an invokable menu command, `do invoke Save --window 5151 -s $session`
+resolves a unique exact accessible name inside the popup and uses UI
+Automation without focusing the popup. This needs upstream `invoke --action`.
+
+For a command whose toolbar IDs change when the panel is rebuilt, scope the
+invocation to a stable container:
+
+```powershell
+winapp-llm do invoke Save --window 4242 --in DocumentEditor -s $session
+```
+
+Use the command's exact accessible name and the container ref from `find`.
+The container needs a unique AutomationId. The command is invoked through its
+current UI Automation selector. This form needs upstream `search --root` and
+`invoke --root --action`.
+
+To move the pointer without clicking, use `do hover-point <canvas-selector> 640,480 -s $session --allow-input`. It uses the same target, bounds, foreground, and input-approval checks as `click-point`, and requires upstream `hover --at`. It does not hold a key during pointer movement. Verify the application state after the move.
+
+To hold a letter while moving through multiple points, use `do hover-path <canvas-selector> "100,200 300,200" --hold-key h -s $session --allow-input`. This requires a WinApp build supporting `hover --path` and `--hold-key`. The key is released after the gesture; if release fails, release it manually.
+
+Use `winapp-llm do ctrl-hover <ref> 640,480 -s <session> --allow-input` with
+explicit approval for mouse and keyboard control. It moves once without a click.
+Inspect `evidence.preview` for the visible window while Ctrl was held. Keep the
+window unobscured. This optional action requires a local WinApp CLI build with
+`ui hover --ctrl-preview`. Standard 0.8.0 lacks this option and the wrapper
+refuses before input.
+
+For window-relative input without inspecting elements, see
+[window-based input](docs/contract.md#window-based-input). Both `window-click`
+and `window-keys` require explicit approval and a compatible WinApp build.
 
 `click-point` requires Microsoft `winapp` 0.8.0 or newer and reports
 `upstream_unsupported` on older versions; upgrade with

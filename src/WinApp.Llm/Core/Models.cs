@@ -47,6 +47,9 @@ internal sealed class SnapshotDocument
 
     public FocusedElementSnapshot? Focused { get; set; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ProcessExited { get; set; }
+
     public List<string> Warnings { get; set; } = [];
 
     public required string ContentHash { get; set; }

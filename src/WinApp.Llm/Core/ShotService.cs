@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 
 namespace WinApp.Llm.Core;
 
@@ -6,7 +7,8 @@ internal sealed record ShotRequest(
     string? Ref = null,
     long? Hwnd = null,
     bool Screen = false,
-    string? Output = null);
+    string? Output = null,
+    bool NativeWindow = false);
 
 internal sealed class ShotResult
 {
@@ -46,11 +48,18 @@ internal sealed class ShotService
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(request);
 
-        var hwnd = await ResolveHwndAsync(session, request, cancellationToken).ConfigureAwait(false);
+        var element = await ResolveElementAsync(session, request, cancellationToken).ConfigureAwait(false);
+        var hwnd = request.Hwnd ?? element?.Hwnd ?? session.MainHwnd;
+        var elementType = element is { Type: not "Unknown" }
+            && string.Equals(element.Ref, element.AutomationId, StringComparison.OrdinalIgnoreCase)
+            && await SupportsTypedCaptureAsync(cancellationToken).ConfigureAwait(false)
+            ? element.Type
+            : null;
         var output = request.Output ?? System.IO.Path.Combine(
             _store.GetEvidenceDirectory(session),
             $"shot-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss-fff}.png");
-        var result = await CaptureWindowAsync(session, hwnd, request.Ref, request.Screen, output, cancellationToken)
+        var result = await CaptureWindowAsync(
+                session, hwnd, request.Ref, request.Screen, output, cancellationToken, elementType, request.NativeWindow)
             .ConfigureAwait(false);
 
         await _store.AppendLogAsync(
@@ -65,6 +74,7 @@ internal sealed class ShotService
                 width = result.Width,
                 height = result.Height,
                 screen = request.Screen,
+                nativeWindow = request.NativeWindow,
             },
             cancellationToken).ConfigureAwait(false);
         return result;
@@ -77,7 +87,9 @@ internal sealed class ShotService
         string? elementRef,
         bool screen,
         string outputPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? elementType = null,
+        bool nativeWindow = false)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -95,11 +107,20 @@ internal sealed class ShotService
         }
 
         arguments.AddRange(["-w", hwnd.ToString(CultureInfo.InvariantCulture), "-o", outputPath]);
+        if (elementType is not null)
+        {
+            arguments.AddRange(["--type", elementType]);
+        }
+
         if (screen)
         {
             arguments.Add("--capture-screen");
         }
 
+        if (nativeWindow)
+        {
+            arguments.Add("--native-window");
+        }
         arguments.Add("--json");
 
         var result = await _client.RunAsync(arguments, session.OwnerId, cancellationToken).ConfigureAwait(false);
@@ -114,34 +135,37 @@ internal sealed class ShotService
             Hwnd = reportedHwnd == 0 ? hwnd : reportedHwnd,
             Ref = elementRef,
             WindowTitle = WinAppJson.GetString(root, "windowTitle"),
-            ForegroundChanged = screen,
+            ForegroundChanged = screen && !nativeWindow,
         };
     }
 
-    private async Task<long> ResolveHwndAsync(
+    private async Task<ElementSnapshot?> ResolveElementAsync(
         SessionDocument session,
         ShotRequest request,
         CancellationToken cancellationToken)
     {
-        if (request.Hwnd is { } explicitHwnd)
+        if (string.IsNullOrWhiteSpace(request.Ref) || _store.GetLatestSnapshotNumber(session) is not { } latest)
         {
-            return explicitHwnd;
+            return null;
         }
 
-        if (string.IsNullOrWhiteSpace(request.Ref))
-        {
-            return session.MainHwnd;
-        }
+        var snapshot = await _store.LoadSnapshotAsync(session, latest, cancellationToken).ConfigureAwait(false);
+        return snapshot.Elements.FirstOrDefault(element =>
+            (request.Hwnd is null || request.Hwnd == element.Hwnd)
+            && string.Equals(request.Ref, element.Ref, StringComparison.OrdinalIgnoreCase));
+    }
 
-        var latest = _store.GetLatestSnapshotNumber(session);
-        if (latest is null)
-        {
-            return session.MainHwnd;
-        }
-
-        var snapshot = await _store.LoadSnapshotAsync(session, latest.Value, cancellationToken).ConfigureAwait(false);
-        return snapshot.ElementsByRef.TryGetValue(request.Ref, out var element)
-            ? element.Hwnd
-            : session.MainHwnd;
+    private async Task<bool> SupportsTypedCaptureAsync(CancellationToken cancellationToken)
+    {
+        var result = await _client.RunAsync(["ui", "--cli-schema"], ownerId: null, cancellationToken).ConfigureAwait(false);
+        using var document = WinAppJson.ParseSuccess(result, "screenshot schema");
+        return document.RootElement.ValueKind == JsonValueKind.Object
+            && document.RootElement.TryGetProperty("subcommands", out var subcommands)
+            && subcommands.ValueKind == JsonValueKind.Object
+            && subcommands.TryGetProperty("screenshot", out var screenshot)
+            && screenshot.ValueKind == JsonValueKind.Object
+            && screenshot.TryGetProperty("options", out var options)
+            && options.ValueKind == JsonValueKind.Object
+            && options.TryGetProperty("--type", out _);
     }
 }
